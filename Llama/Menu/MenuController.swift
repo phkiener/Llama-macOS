@@ -205,6 +205,15 @@ final class MenuController: NSObject, NSMenuDelegate {
     modelManager.refreshDownloadedModels()
   }
 
+  /// AppKit keeps at most one item highlighted per menu; mirror that state onto
+  /// the rows so a dropped tracking event cannot leave a row lit.
+  func menu(_ menu: NSMenu, willHighlight item: NSMenuItem?) {
+    guard menu === statusItem.menu else { return }
+    for menuItem in menu.items {
+      (menuItem.view as? ItemView)?.setHighlight(menuItem === item)
+    }
+  }
+
   func menuDidClose(_ menu: NSMenu) {
     guard menu === statusItem.menu else { return }
     isMenuOpen = false
@@ -465,7 +474,16 @@ final class MenuController: NSObject, NSMenuDelegate {
   }
 
   private func quitApp() {
-    NSApplication.shared.terminate(nil)
+    // Close the menu first, then quit once its tracking loop has ended. Quit is
+    // a button in a custom view, so it fires while the menu is still tracking;
+    // terminating right there exits with the menu still open as far as the
+    // system is concerned, and an auto-hidden Dock then won't show until
+    // something else in the menu bar is clicked (#153). A `.default`-mode
+    // perform runs only after tracking (which runs in `.eventTracking`) is over.
+    statusItem.menu?.cancelTrackingWithoutAnimation()
+    RunLoop.main.perform(inModes: [.default]) {
+      NSApplication.shared.terminate(nil)
+    }
   }
 
   // MARK: - Installed Section
@@ -486,7 +504,23 @@ final class MenuController: NSObject, NSMenuDelegate {
     let host = LlamaServer.resolvedHost
     let modelsUrl = URL(string: "http://\(host):\(LlamaServer.port)/models")
     let header = SectionHeaderView(title: "Installed", linkText: "models", linkUrl: modelsUrl)
+
+    // Pinned models go first in the list, so the models someone reaches for
+    // most are always at the top, with a dashed line between them and the rest.
+    // Within Installed rather than in a section of their own: they are
+    // installed models too, and a separate section made Installed look
+    // incomplete. The line marks the split -- without it the order looks like
+    // a sorting bug -- and is dashed and inset (see `SeparatorView`) so it
+    // doesn't read as another section. Only the menu moves them up: other
+    // surfaces (the capture selector, `models.ini`) keep their own ordering.
+    let pinnedIds = UserSettings.pinnedModelIds
+    let pinned = models.filter { pinnedIds.contains($0.id) }
+    let models = models.filter { !pinnedIds.contains($0.id) }
     menu.addItem(NSMenuItem.viewItem(with: header))
+    buildInstalledRows(pinned, collidingKeys: collidingKeys).forEach { menu.addItem($0) }
+    if !pinned.isEmpty && !models.isEmpty {
+      menu.addItem(NSMenuItem.viewItem(with: SeparatorView(dashed: true)))
+    }
 
     // Progressive disclosure: a long list pushes the footer (Settings/Quit) past
     // the bottom of the screen, so when collapsed we show only the first
@@ -501,7 +535,8 @@ final class MenuController: NSObject, NSMenuDelegate {
       // Always keep "live" rows on screen even past the fold -- a running model
       // or an in-flight download below row N would otherwise vanish when
       // collapsed, hiding exactly the rows the user most wants to watch. Only
-      // idle models get hidden.
+      // idle models get hidden. (Pinned models are never collapsed -- they're
+      // added above, outside this count.)
       visibleModels = Array(models.prefix(Self.installedCollapsedCount))
       visibleModels += models.dropFirst(Self.installedCollapsedCount).filter(isLiveRow)
     }
@@ -610,6 +645,20 @@ final class MenuController: NSObject, NSMenuDelegate {
     // (the primary action on a model); Load/Unload follows the model's state
     // (status-change rebuilds keep it current); Delete closes the set.
     menu.addItem(NSMenuItem.viewItem(with: SeparatorView(height: SeparatorView.pageHeight)))
+    // Ahead of Chat when there's one: it's what the row's "Update" sent the
+    // user here for. Detail is what it downloads -- only the changed files.
+    // Clicking returns to the list, where the row shows the transfer like any
+    // download (pause, resume, cancel); the model keeps working meanwhile.
+    if let update = modelManager.updates[model.id] {
+      menu.addItem(NSMenuItem.viewItem(with: ActionItemView(
+        title: "Update", symbol: "arrow.down.circle",
+        detail: Format.bytesAdaptive(update.downloadBytes)
+      ) { [weak self] in
+        self?.actionHandler.update(model: model)
+        self?.selectedModelId = nil
+        self?.rebuildMenuIfPossible()
+      }))
+    }
     // Decision and embedding models can't chat and the request builder only
     // writes chat requests, so both rows are left off their pages -- a Chat
     // row that opens a WebUI erroring on every message is worse than no row.
@@ -686,6 +735,17 @@ final class MenuController: NSObject, NSMenuDelegate {
       hfRow?.openInBrowser(url)
     }
     menu.addItem(NSMenuItem.viewItem(with: hfRow))
+    // Pin keeps a model at the top of the installed list. Like
+    // Load/Unload, one row whose title says what clicking it will do. The page
+    // rebuilds in place, so the row flips right away and the menu stays open.
+    let isPinned = UserSettings.isPinned(model.id)
+    menu.addItem(NSMenuItem.viewItem(with: ActionItemView(
+      title: isPinned ? "Unpin" : "Pin",
+      symbol: isPinned ? "pin.slash" : "pin"
+    ) { [weak self] in
+      UserSettings.setPinned(model.id, !isPinned)
+      self?.rebuildMenuIfPossible()
+    }))
     // Load and Unload share one slot, so the row always says what clicking it
     // will do. Requests already load a model on demand, so Load isn't needed
     // for anything to work -- it's there because "load the model" is what
@@ -720,7 +780,6 @@ final class MenuController: NSObject, NSMenuDelegate {
       self?.actionHandler.delete(model: model)
     }))
   }
-
 
   private func openModelPage(_ modelId: String) {
     selectedModelId = modelId

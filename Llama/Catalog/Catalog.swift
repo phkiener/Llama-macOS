@@ -6,12 +6,14 @@ import os.log
 /// Llama no longer ships a hard-coded catalog; curation lives on the web at
 /// `llama.app`, which also publishes a JSON endpoint the app can
 /// consume. We use it for a lightweight in-app "Discover" section — a handful of
-/// featured families, up to two device-appropriate picks each — so a fresh
-/// install can get a model running in a couple of clicks without first visiting
-/// the website.
+/// featured families, one device-appropriate pick each — so a fresh install can
+/// get a model running in a couple of clicks without first visiting the
+/// website.
 ///
-/// Each featured family shows every size this Mac can run, one row per size,
-/// each resolved to the highest-precision quant that fits. "Full precision" is
+/// Each featured family shows one row: the largest size this Mac can run,
+/// resolved to the highest-precision quant that fits. One row per family keeps
+/// the list to distinct choices -- several sizes of one family read as the same
+/// model listed again, and made the list long on Macs with lots of memory. "Full precision" is
 /// whatever the catalog lists as the size's top build — Q8 for 16-bit families,
 /// Q4 for QAT ones like Gemma 3 — and lower quants are strictly fallbacks. So a
 /// row's quant is never a choice we made: a below-top quant means the top one
@@ -63,6 +65,8 @@ enum Catalog {
     let maxMemGb: UInt64?
     /// Whether the catalog marks this size as the suggested starting point for
     /// newcomers. The row gets a "Good first model" badge and is listed first.
+    /// Only shown when it's the size picked for its family (the largest that
+    /// fits), so it belongs on a family's largest size or a one-size family.
     /// Absent → false.
     let goodFirstModel: Bool?
     let builds: [Build]

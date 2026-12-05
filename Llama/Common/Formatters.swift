@@ -186,17 +186,21 @@ extension Format {
   /// stuck. A nil rate while downloading shows "Starting…" instead — the gap
   /// between kicking off a (re)start and the first bytes flowing can run many
   /// seconds (metadata resolve, connection setup), and an empty slot there
-  /// reads as dead.
+  /// reads as dead. Once all the bytes are in, "Verifying…" takes the rate's
+  /// place for the seconds the final hash check takes -- a full bar with a
+  /// frozen rate would look hung.
   /// Progress is conveyed by the bar, so no percentage here. Uses tabular digits
   /// (so the counting-up figures don't jitter their width) and the same
   /// secondary font / color / no-tightening paragraph style as `modelMetadata`.
   static func downloadSubtitle(
     downloadedBytes: Int64, totalBytes: Int64, paused: Bool,
-    bytesPerSecond: Int64? = nil
+    verifying: Bool = false, bytesPerSecond: Int64? = nil
   ) -> NSAttributedString {
     var text = "\(bytesAdaptive(downloadedBytes)) of \(bytesAdaptive(totalBytes))"
     if paused {
       text += " · Paused"
+    } else if verifying {
+      text += " · Verifying…"
     } else if let bps = bytesPerSecond {
       text += " · \(bytesAdaptive(bps))/s"
     } else {
@@ -216,9 +220,14 @@ extension Format {
   /// If a note is provided, it replaces the line: an incompatibility
   /// ("Requires a Mac with 32 GB+ of memory") or a failed load ("Couldn’t load")
   /// For sideloaded models awaiting their MemProfile: "3.1 GB  ∣  estimating..."
+  ///
+  /// `updateAvailable` ends the line with "Update" in the accent color -- the
+  /// model's files changed on Hugging Face (see `ModelManager+Updates`). The
+  /// model page has the action; the row only flags it.
   static func modelMetadata(
     for model: Model,
-    note: String? = nil
+    note: String? = nil,
+    updateAvailable: Bool = false
   ) -> NSAttributedString {
     let result = NSMutableAttributedString()
 
@@ -260,6 +269,13 @@ extension Format {
         // and projected memory usage are available on the model page, so the
         // collapsed row stays focused on the current choice.
         result.append(NSAttributedString(string: tier.label, attributes: secondaryAttributes))
+      }
+
+      if updateAvailable {
+        result.append(NSAttributedString(string: "  ∣  ", attributes: secondaryAttributes))
+        var accent = secondaryAttributes
+        accent[.foregroundColor] = NSColor.controlAccentColor
+        result.append(NSAttributedString(string: "Update", attributes: accent))
       }
     }
 

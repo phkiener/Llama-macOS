@@ -93,6 +93,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Filter out non-actionable network errors globally so they don't use up quota
         options.beforeSend = { event in
+          if isSystemOnlyAppHang(event) { return nil }
           if let error = event.error as NSError? {
             let ignoredCodes = [
               NSURLErrorCancelled,
@@ -122,6 +123,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // has to be current first, and `scanNow()` explains why that ordering can't
     // be arranged with an async scan.
     ModelManager.shared.scanNow()
+
+    // Look for installed models whose files changed on Hugging Face.
+    ModelManager.shared.startUpdateChecks()
 
     // Create the AppKit-based status bar menu (installed models only for now)
     menuController = MenuController()

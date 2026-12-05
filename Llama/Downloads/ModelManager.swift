@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 import Network
 import Sentry
@@ -31,9 +30,17 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// downloading, or paused (have a leftover `.partial` dir from a previous
   /// session). This is the primary list shown in the "Installed" section of
   /// the menu.
+  ///
+  /// An installed model that's being updated is in more than one of the three
+  /// lists, and gets one row: the installed one, which shows the update's
+  /// transfer (see `status(for:)`).
   var managedModels: [Model] {
-    (downloadedModels + downloadingModels + pausedModels)
-      .sorted(by: Model.displayOrder(_:_:))
+    let installedIds = Set(downloadedModels.map(\.id))
+    let downloading = downloadingModels.filter { !installedIds.contains($0.id) }
+    let paused = pausedModels.filter {
+      !installedIds.contains($0.id) && activeDownloads[$0.id] == nil
+    }
+    return (downloadedModels + downloading + paused).sorted(by: Model.displayOrder(_:_:))
   }
 
   var downloadingModels: [Model] {
@@ -41,8 +48,8 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   }
 
   /// Entries with on-disk `.partial` bytes but no in-flight transfer.
-  /// `apply(_:)` excludes ids that are installed or actively downloading at
-  /// refresh time.
+  /// `apply(_:)` excludes ids that are actively downloading at refresh time.
+  /// An installed id here is a paused update.
   var pausedModels: [Model] {
     pausedDownloads.values.map(\.model)
   }
@@ -59,12 +66,12 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// an interrupted download reappears as a paused row rather than vanishing.
   var pausedDownloads: [String: PausedDownload] = [:]
 
-  /// Per-task streaming state for in-flight downloads, keyed by
-  /// `URLSessionTask.taskIdentifier`. Accessed from both the URLSession delegate
-  /// queue (nonisolated) and the main actor; the table serializes all access.
+  /// In-flight segment requests and the writers they stream into. Accessed from
+  /// both the URLSession delegate queue (nonisolated) and the main actor; the
+  /// table serializes all access.
   nonisolated let writerTable = WriterTable()
 
-  // Retry policy. The per-URL attempt counters live on each `ActiveDownload`
+  // Retry policy. The per-segment attempt counters live on each `ActiveDownload`
   // entry, so they're dropped automatically with the entry on teardown.
   let maxRetryAttempts = 3
   let baseRetryDelay: TimeInterval = 2.0  // Doubles each attempt: 2s, 4s, 8s
@@ -81,12 +88,29 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// wrongly treated as offline.
   var isNetworkAvailable = true
 
-  private var urlSession: URLSession!
+  /// One session per segment slot: segment `i` of every file goes through
+  /// `sessions[i % count]`. Within a session, URLSession multiplexes every
+  /// request to a host over one HTTP/2 connection, and one connection is the
+  /// bottleneck -- measured on a GitHub macOS runner, 8 ranges in one session
+  /// ran no faster than 1 (~50 MB/s), while 8 sessions reached ~370 MB/s.
+  private var sessions: [URLSession] = []
   let logger = Logger(subsystem: Logging.subsystem, category: "ModelManager")
 
   /// Minimum interval between progress notifications, to prevent excessive UI
   /// refreshes. The per-download timestamp lives on the `ActiveDownload` entry.
   let notificationThrottleInterval: TimeInterval = 0.1
+
+  /// Each installed repo's files on Hugging Face, by repo-relative path, as
+  /// the last update check fetched them. Keyed by `org/repo`.
+  var upstreamFiles: [String: [String: HFRepoResolver.Sibling]] = [:]
+
+  /// Installed models whose files changed on Hugging Face, by model id --
+  /// derived from `upstreamFiles` and the installed files on every scan and
+  /// check (see `ModelManager+Updates`).
+  var updates: [String: ModelUpdate] = [:]
+
+  /// Repeats the update check while the app runs.
+  var updateCheckTimer: Timer?
 
   override init() {
     super.init()
@@ -96,14 +120,21 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // it needs (model, cache dir, plan) — so they never hop back to the main actor synchronously;
     // they only fire-and-forget `DispatchQueue.main.async` for UI/state updates. Shared writer
     // state lives in `writerTable`, which serializes access on its own queue.
+    //
+    // Serial, as URLSession asks of a delegate queue: a task's callbacks then
+    // arrive in order, which segment writes rely on -- each chunk lands at the
+    // offset its predecessors advanced to. All the pool's sessions share it.
     let queue = OperationQueue()
     queue.qualityOfService = .userInitiated
+    queue.maxConcurrentOperationCount = 1
 
     let config = URLSessionConfiguration.default
     config.timeoutIntervalForRequest = 120  // Temporary network stalls
     config.timeoutIntervalForResource = 60 * 60 * 24  // 24 hours for large files
 
-    urlSession = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    sessions = (0..<PartialState.maxSegments).map { _ in
+      URLSession(configuration: config, delegate: self, delegateQueue: queue)
+    }
 
     // Watch the network path so connectivity-paused downloads can auto-resume when
     // the path is restored (e.g. after wake-from-sleep, once wifi reassociates).
@@ -153,6 +184,14 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       return
     }
 
+    // A paused update's row is the installed model, whose files are local --
+    // the paused entry has the one to download, with each file's remote URL.
+    let model = pausedDownloads[model.id]?.model ?? model
+
+    // An installed model downloading again is an update: its files changed on
+    // Hugging Face (see `ModelManager+Updates`).
+    let isUpdate = resolvedPaths[model.id] != nil
+
     // Transition paused → downloading. Bytes-on-disk are already in the `.partial`
     // file, so no need to hold them in pausedDownloads once the transfer is live.
     // We do keep the byte count around to pre-seed the placeholder Progress below —
@@ -163,8 +202,18 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // offline again the transient path parks it anew.
     let resumedBytes = pausedDownloads.removeValue(forKey: model.id)?.bytesOnDisk ?? 0
 
-    let filesToDownload = try prepareDownload(for: model)
-    guard !filesToDownload.isEmpty else { return }
+    // A fresh download skips the files the cache already has (`filesRequired`).
+    // An update assumes none: once the plan says what each file is now,
+    // `linkCachedFiles` links every one whose content is on disk -- all the
+    // unchanged ones -- and hands back the rest to download.
+    let filesToDownload: [URL]
+    if isUpdate {
+      try validateDiskSpace(for: model, remainingBytes: updates[model.id]?.downloadBytes ?? 0)
+      filesToDownload = []
+    } else {
+      filesToDownload = try prepareDownload(for: model)
+      guard !filesToDownload.isEmpty else { return }
+    }
 
     logger.info("Starting download for model: \(model.displayName)")
 
@@ -180,15 +229,15 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // value matches what `ActiveDownload.refreshProgress` will compute once writers open
     // (completedFilesBytes=0 + activeBytes=existing partial bytes), so there's no jump.
     let modelId = model.id
-    let totalUnitCount = max(remainingBytesRequired(for: model), 1)
+    // An update's total is only the files it fetches, not the model's.
+    let totalUnitCount = max(
+      isUpdate
+        ? max(updates[modelId]?.downloadBytes ?? 0, resumedBytes)
+        : remainingBytesRequired(for: model),
+      1)
     let progress = Progress(totalUnitCount: totalUnitCount)
     progress.completedUnitCount = min(resumedBytes, totalUnitCount)
-    activeDownloads[modelId] = ActiveDownload(
-      model: model,
-      progress: progress,
-      tasks: [:],
-      completedFilesBytes: 0
-    )
+    activeDownloads[modelId] = ActiveDownload(model: model, progress: progress)
     postDownloadsDidChange()
 
     // Fetch HF metadata before starting download tasks.
@@ -220,7 +269,14 @@ class ModelManager: NSObject, URLSessionDataDelegate {
         self.activeDownloads[modelId]?.plan = plan
         self.logger.info("HF download plan ready for \(model.displayName): \(plan.repoDir)")
         let unlinked = self.linkCachedFiles(for: model, plan: plan, downloading: filesToDownload)
-        self.startDownloadTasks(model: model, files: filesToDownload + unlinked)
+        let files = filesToDownload + unlinked
+        // An update whose changed files are all in the cache already (another
+        // quant's update brought in the mmproj they share) has nothing to fetch.
+        guard !files.isEmpty else {
+          self.completeDownload(model: model, plan: plan)
+          return
+        }
+        self.startDownloadTasks(model: model, files: files)
       }
     }
   }
@@ -242,9 +298,10 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     }
   }
 
-  /// Starts URLSession data tasks for the given files.
-  /// Each file streams into a `.partial` file under `<hf-cache>/.llama-partial/<modelId>/`;
-  /// if a partial already exists on disk, we resume via a `Range` header.
+  /// Starts the downloads of the given files.
+  /// Each file streams into a `.partial` file under `<hf-cache>/.llama-partial/<modelId>/`,
+  /// split into segments fetched in parallel by range requests; segments with
+  /// bytes on disk from an earlier attempt resume where they left off.
   private func startDownloadTasks(model: Model, files: [URL]) {
     let modelId = model.id
     // Reuse the placeholder entry `downloadModel` registered — it already carries
@@ -257,10 +314,9 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     }
     let cacheDir = UserSettings.hfCacheDirectory
 
-    // Open every `.partial` writer off the main actor (each re-hashes its on-disk
-    // prefix — potentially many GB on a resume), then hop back here to register
-    // the tasks and start them. The `Task` inherits the main actor, so the body
-    // resumes on it after each `await`.
+    // Open every `.partial` writer off the main actor (file I/O), then hop back
+    // here to register them and start their segments. The `Task` inherits the
+    // main actor, so the body resumes on it after each `await`.
     Task {
       var writers: [PartialWriter] = []
       do {
@@ -269,7 +325,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
             try await openPartialWriter(model: model, cacheDir: cacheDir, url: fileUrl, plan: plan))
         }
       } catch {
-        // Couldn't open/rehash one of the partials — abort the whole model
+        // Couldn't open one of the partials — abort the whole model
         // download and close any handles we did open so we don't leak them.
         for writer in writers { writer.closeHandle() }
         failDownload(
@@ -278,50 +334,68 @@ class ModelManager: NSObject, URLSessionDataDelegate {
         return
       }
 
-      // Register and start each task. `startWriterTask` skips (and closes) any
-      // writer whose download was cancelled/paused while we were hashing.
-      for writer in writers { startWriterTask(writer, modelId: modelId) }
+      // Cancelled or paused while the files were being opened.
+      guard activeDownloads[modelId] != nil else {
+        for writer in writers { writer.closeHandle() }
+        return
+      }
+      // Register every writer before starting any: a file that's already
+      // complete goes straight to verification, and the download counts as
+      // done when the last registered writer is promoted.
+      for writer in writers { activeDownloads[modelId]?.writers[writer.url] = writer }
+      for writer in writers { startSegments(of: writer) }
       refreshProgress(modelId: modelId)
       postDownloadsDidChange()
     }
   }
 
-  /// Registers an opened writer's data task with the transfer machinery and starts it.
-  /// No-op (closing the writer's handle) if the download was cancelled while the writer
-  /// was being opened off the main actor. Main-actor only.
-  func startWriterTask(_ writer: PartialWriter, modelId: String) {
-    guard activeDownloads[modelId] != nil else {
-      writer.closeHandle()
+  /// Starts a request for each of the file's unfinished segments -- or, for a
+  /// resumed file that has all its bytes already, goes straight to verification.
+  private func startSegments(of writer: PartialWriter) {
+    let pending = writerTable.sync { _ in
+      writer.state.segments.indices.filter { !writer.state.segments[$0].isDone }
+    }
+    if pending.isEmpty {
+      finalizeIfComplete(writer)
+    } else {
+      for index in pending { startSegment(index, of: writer) }
+    }
+  }
+
+  /// Registers a range request for one segment with the transfer machinery and
+  /// starts it. No-op if the download was cancelled or paused in the meantime
+  /// (e.g. while a retry waited out its backoff). Main-actor only.
+  func startSegment(_ index: Int, of writer: PartialWriter) {
+    let modelId = writer.modelId
+    guard activeDownloads[modelId]?.writers[writer.url] === writer else { return }
+
+    let segment = writerTable.sync { _ in writer.state.segments[index] }
+    // A retry of a segment whose bytes all arrived before its connection
+    // dropped: nothing to fetch, but it may have been the file's last.
+    guard !segment.isDone else {
+      finalizeIfComplete(writer)
       return
     }
-    let task = makeDataTask(for: writer.url, modelId: modelId, writer: writer)
-    writerTable.sync { $0[task.taskIdentifier] = writer }
-    _ = updateActiveDownload(modelId: modelId) { $0.addTask(task) }
+
+    // Sync, so it can't refresh: every path here first awaits `HFAuth.token()`
+    // (the plan fetch, `restartSegment`), which leaves the stored token fresh.
+    var request = HFRequest.make(writer.url, token: HFAuth.currentToken)
+    request.setValue("bytes=\(segment.offset)-\(segment.end - 1)", forHTTPHeaderField: "Range")
+    if segment.written > 0 {
+      logger.info(
+        "Resuming \(writer.filename) segment \(index) from byte \(segment.offset)")
+    }
+    let task = sessions[index % sessions.count].dataTask(with: request)
+    task.taskDescription = modelId
+    writerTable.sync {
+      $0[ObjectIdentifier(task)] = SegmentTask(task: task, writer: writer, index: index)
+    }
+    activeDownloads[modelId]?.addTask(task)
     task.resume()
   }
 
-  /// Builds a URLSessionDataTask for a remote file. Adds a `Range: bytes=N-` header when
-  /// the writer's on-disk `.partial` already has N bytes.
-  func makeDataTask(
-    for url: URL, modelId: String, writer: PartialWriter
-  ) -> URLSessionDataTask {
-    // Sync, so it can't refresh: every path here first awaits `HFAuth.token()`
-    // (the plan fetch, `restartTask`), which leaves the stored token fresh.
-    var request = HFRequest.make(url, token: HFAuth.currentToken)
-    if writer.bytesWritten > 0 {
-      request.setValue("bytes=\(writer.bytesWritten)-", forHTTPHeaderField: "Range")
-      logger.info(
-        "Resuming \(url.lastPathComponent) from byte \(writer.bytesWritten)")
-    }
-    let task = urlSession.dataTask(with: request)
-    task.taskDescription = modelId
-    return task
-  }
-
-  /// Opens (or creates) the `.partial` file for a remote URL and rebuilds the running SHA256
-  /// hash over any already-present prefix. `nonisolated async` so the re-hash runs off the
-  /// main actor: on a resumed download the existing prefix can be many GB, and hashing it
-  /// synchronously on the main actor freezes the UI (spinning-wait cursor) until it finishes.
+  /// Opens (or creates) the `.partial` file for a remote URL along with its
+  /// segment state. `nonisolated async` so the file I/O runs off the main actor.
   nonisolated func openPartialWriter(
     model: Model, cacheDir: URL, url: URL, plan: HFDownloadPlan
   ) async throws -> PartialWriter {
@@ -335,34 +409,44 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     let dir = partialURL.deletingLastPathComponent()
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-    // Stat existing partial (0 if absent). Create empty file if missing so FileHandle(forWritingTo:) works.
-    let existing: Int64
-    if FileManager.default.fileExists(atPath: partialURL.path) {
-      existing = FileManager.default.fileSize(atPath: partialURL.path)
+    // The plan fetch fails without every file's size, so this always passes.
+    guard let size = plan.fileSizes[url] else { throw URLError(.cannotParseResponse) }
+
+    let fm = FileManager.default
+    let exists = fm.fileExists(atPath: partialURL.path)
+    let saved = exists ? PartialState.load(for: partialURL) : nil
+    let state: PartialState
+    if let saved, saved.size == size {
+      state = saved
     } else {
-      FileManager.default.createFile(atPath: partialURL.path, contents: nil)
-      existing = 0
+      // No state to resume from. A `.partial` without saved state was written
+      // front to back by an earlier app version, so its bytes are the file's
+      // first ones -- keep them. Anything else starts over: no `.partial`, one
+      // larger than the file, or saved state for another size (the file
+      // changed upstream since).
+      let legacy = exists && saved == nil ? fm.fileSize(atPath: partialURL.path) : 0
+      let prefix = legacy <= size ? legacy : 0
+      if prefix == 0 {
+        fm.createFile(atPath: partialURL.path, contents: nil)  // creates or truncates
+      }
+      state = PartialState(size: size, prefix: prefix)
     }
+    // Saved before the first byte is written, so a `.partial` without saved
+    // state can only be an earlier app version's -- the case above relies on it.
+    try state.save(for: partialURL)
 
     let handle = try FileHandle(forWritingTo: partialURL)
-    try handle.seekToEnd()
-
-    var hasher = SHA256()
-    if existing > 0 {
-      try HFCache.feedHasher(&hasher, from: partialURL)
-    }
 
     return PartialWriter(
       model: model, cacheDir: cacheDir, plan: plan,
-      url: url, filename: filename,
-      partialURL: partialURL, handle: handle, hasher: hasher,
-      bytesWritten: existing,
+      url: url, filename: filename, partialURL: partialURL,
+      handle: handle, state: state,
       expectedBlobHash: plan.blobHashes[url]
     )
   }
 
-  /// Fetches HF file metadata (commit hash, blob hashes) for a model via HEAD requests.
-  /// Each HEAD request returns both X-Repo-Commit and X-Linked-Etag, so one request
+  /// Fetches HF file metadata (commit hash, blob hashes, sizes) for a model via HEAD requests.
+  /// Each HEAD request returns X-Repo-Commit, X-Linked-Etag and X-Linked-Size, so one request
   /// per file gives us everything we need. Returns nil on failure (caller aborts download),
   /// or throws `HFCache.GatedRepoError` when the repo is gated and we lack access.
   private nonisolated func fetchHFDownloadPlan(for model: Model) async throws -> HFDownloadPlan? {
@@ -381,21 +465,53 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // Collect blob hashes (some may be nil if header was missing)
     let blobHashes = allMetadata.compactMapValues(\.blobHash)
 
-    return HFDownloadPlan(repoDir: repoDir, commit: commit, blobHashes: blobHashes)
+    // Sizes, though, are required: a file is split into segments by its size.
+    // A file missing one had its HEAD fail (HF sends X-Linked-Size for every
+    // file), so the download fails as for any metadata the HEADs didn't get.
+    let fileSizes = allMetadata.compactMapValues(\.size)
+    guard model.allDownloadUrls.allSatisfy({ fileSizes[$0] != nil }) else { return nil }
+
+    return HFDownloadPlan(
+      repoDir: repoDir, commit: commit, blobHashes: blobHashes, fileSizes: fileSizes)
   }
 
   /// Gets the current status of a model.
+  /// A download comes before installed: an installed model being updated
+  /// shows the update's transfer, as any downloading row does.
   func status(for model: Model) -> ModelStatus {
-    if downloadedModels.contains(where: { $0.id == model.id }) {
-      return .installed
-    }
+    let isInstalled = hasInstalledFiles(model)
     if let download = activeDownloads[model.id] {
       return .downloading(download.progress)
     }
     if let paused = pausedDownloads[model.id] {
-      return .paused(bytesOnDisk: paused.bytesOnDisk, totalBytes: model.fileSize)
+      // A paused update counts only the files it fetches: their sizes are
+      // saved beside its partials, so this holds after a relaunch too, before
+      // the update check has run. (Its estimate is the fallback for a pause
+      // before the first file's state was written.)
+      let total =
+        isInstalled
+        ? (paused.totalBytes > 0
+          ? paused.totalBytes : (updates[model.id]?.downloadBytes ?? paused.model.fileSize))
+        : model.fileSize
+      return .paused(bytesOnDisk: paused.bytesOnDisk, totalBytes: total)
+    }
+    if isInstalled {
+      return .installed
     }
     return .available
+  }
+
+  /// Whether the model is on disk and runnable -- true for an installed model
+  /// in the middle of an update too, unlike `isInstalled`, which follows the
+  /// row's status.
+  func hasInstalledFiles(_ model: Model) -> Bool {
+    downloadedModels.contains(where: { $0.id == model.id })
+  }
+
+  /// Whether an in-flight download has all its bytes and is verifying them
+  /// (see `ActiveDownload.isVerifying`).
+  func isVerifying(_ model: Model) -> Bool {
+    activeDownloads[model.id]?.isVerifying ?? false
   }
 
   /// Current transfer rate for an in-flight download, in bytes/sec.
@@ -436,7 +552,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
           try HFCache.deleteModelFiles(
             cacheDir: cacheDir,
             repoDir: paths.hfRepoDirName,
-            paths: paths,
+            paths: paths.allPaths,
             keeping: inUse
           )
         }
@@ -591,12 +707,17 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     var models: [Model]
     var resolvedPaths: [String: ResolvedPaths]
     var needsProfile: [(id: String, path: String)]
-    var paused: [(model: Model, bytesOnDisk: Int64)]
+    var paused: [(model: Model, bytesOnDisk: Int64, totalBytes: Int64)]
   }
 
   /// The scan itself: pure disk work, no state touched, so it can run on the
   /// main actor at launch or off it for every later refresh.
-  nonisolated private static func scan(cacheDir hfCacheDir: URL) -> ScanResult {
+  ///
+  /// `downloadingIds` are the downloads running at the time, whose partials
+  /// the cleanup below must leave alone.
+  nonisolated private static func scan(
+    cacheDir hfCacheDir: URL, downloadingIds: Set<String>
+  ) -> ScanResult {
     let discovered = HFCache.scanForSideloaded(cacheDir: hfCacheDir)
 
     // Apply cached mem-profile when available; queue the rest for async probing.
@@ -615,20 +736,25 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       models.append(entry)
     }
 
-    // Garbage-collect partial dirs whose target is now installed.
-    let installedIds = Set(models.map(\.id))
-    HFCache.cleanInstalledPartials(cacheDir: hfCacheDir, installedIds: installedIds)
+    // Garbage-collect partial dirs whose target is now installed -- except
+    // an update's, which is an installed model's by definition: one running,
+    // or one paused with bytes to resume from.
+    let finishedIds = Set(models.map(\.id)).subtracting(downloadingIds).filter {
+      HFCache.partialBytes(cacheDir: hfCacheDir, modelId: $0) == 0
+    }
+    HFCache.cleanInstalledPartials(cacheDir: hfCacheDir, installedIds: finishedIds)
 
     // Rehydrate paused rows for downloads interrupted in a previous session:
     // decode each on-disk placeholder back into a `Model` and pair it with its
     // current bytes-on-disk. No network resolve needed — the placeholder
     // carries the full `Model`.
     let pausedEntries = HFCache.scanPlaceholders(cacheDir: hfCacheDir).compactMap {
-      url -> (model: Model, bytesOnDisk: Int64)? in
+      url -> (model: Model, bytesOnDisk: Int64, totalBytes: Int64)? in
       guard let data = try? Data(contentsOf: url),
         let model = try? JSONDecoder().decode(Model.self, from: data)
       else { return nil }
-      return (model, HFCache.partialBytes(cacheDir: hfCacheDir, modelId: model.id))
+      let progress = HFCache.partialProgress(cacheDir: hfCacheDir, modelId: model.id)
+      return (model, progress.done, progress.total)
     }
 
     return ScanResult(
@@ -642,10 +768,11 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     if applySimulatedModelsIfEnabled() { return }
 
     let hfCacheDir = UserSettings.hfCacheDirectory
+    let downloadingIds = Set(activeDownloads.keys)
 
     // Move directory reading to background queue to avoid blocking main thread
     Task.detached { [weak self] in
-      let result = Self.scan(cacheDir: hfCacheDir)
+      let result = Self.scan(cacheDir: hfCacheDir, downloadingIds: downloadingIds)
       guard let self else { return }
       await MainActor.run { self.apply(result) }
     }
@@ -669,7 +796,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// the user actually has.
   func scanNow() {
     if applySimulatedModelsIfEnabled() { return }
-    apply(Self.scan(cacheDir: UserSettings.hfCacheDirectory))
+    apply(Self.scan(cacheDir: UserSettings.hfCacheDirectory, downloadingIds: []))
   }
 
   /// DEBUG fixture: replaces the real cache scan with a large, realistic list so
@@ -693,12 +820,13 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   private func apply(_ result: ScanResult) {
     downloadedModels = result.models.sorted(by: Model.displayOrder(_:_:))
     resolvedPaths = result.resolvedPaths
-    // Drop paused entries that are now installed or actively downloading, then
-    // fold in the rehydrated on-disk placeholders. The merge is idempotent: a
-    // download paused this session has both an in-memory entry and a placeholder
+    // Drop paused entries that are actively downloading, then fold in the
+    // rehydrated on-disk placeholders. The merge is idempotent: a download
+    // paused this session has both an in-memory entry and a placeholder
     // carrying the same `Model`, and an active download's id is excluded below.
-    let excluded = Set(downloadedModels.map(\.id))
-      .union(activeDownloads.keys)
+    // Installed ids stay: those are paused updates (the scan already cleared
+    // the partials of downloads that simply finished).
+    let excluded = Set(activeDownloads.keys)
     pausedDownloads = pausedDownloads.filter { !excluded.contains($0.key) }
     for entry in result.paused where !excluded.contains(entry.model.id) {
       // Preserve an existing entry's resumeOnReconnect flag — placeholders know
@@ -706,12 +834,15 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       // connectivity-parked download from auto-resuming when a refresh lands
       // mid-outage.
       pausedDownloads[entry.model.id] = PausedDownload(
-        model: entry.model, bytesOnDisk: entry.bytesOnDisk,
+        model: entry.model, bytesOnDisk: entry.bytesOnDisk, totalBytes: entry.totalBytes,
         resumeOnReconnect: pausedDownloads[entry.model.id]?.resumeOnReconnect ?? false)
     }
 
     // Only reload server if models.ini actually changed
     syncServer()
+
+    // The installed files may have changed under the last check's results.
+    recomputeUpdates()
 
     NotificationCenter.default.post(name: .LBModelDownloadedListDidChange, object: self)
 
@@ -770,7 +901,19 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// Discards an ongoing or paused download — removes `.partial` files, clears
   /// bookkeeping. A subsequent start begins from byte zero.
   func cancelModelDownload(_ model: Model) {
+    let wasUpdate =
+      (activeDownloads[model.id] != nil || pausedDownloads[model.id] != nil)
+      && resolvedPaths[model.id] != nil
     tearDownActiveDownload(modelId: model.id, outcome: .discard)
+    // A cancelled update leaves the links it made in its new snapshot; the
+    // model stays where the scan found it.
+    if wasUpdate, let paths = resolvedPaths[model.id],
+      let commit = HFCache.snapshotLocation(of: paths.modelFile)?.commit
+    {
+      removeOtherSnapshotCopies(
+        of: model.id, repoDir: paths.hfRepoDirName, commit: commit,
+        relativePaths: paths.allPaths.compactMap { HFCache.snapshotLocation(of: $0)?.relativePath })
+    }
   }
 
   /// Stops an in-flight download but keeps the `.partial` bytes on disk so the user
@@ -799,34 +942,23 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// Does NOT delete partial files — that's a separate decision (user cancel vs. failure).
   private func cancelTasks(for modelId: String) {
     guard let download = activeDownloads[modelId] else { return }
-    let taskIds = Array(download.tasks.keys)
     for task in download.tasks.values {
       task.cancel()
     }
-    // Drop writers and close their handles synchronously so the partial files aren't held open.
-    writerTable.sync { writers in
-      for id in taskIds {
-        writers.removeValue(forKey: id)?.closeHandle()
+    writerTable.sync { entries in
+      for key in download.tasks.keys {
+        entries.removeValue(forKey: key)
       }
-    }
-  }
-
-  /// Updates an active download by applying a modification and removing it if empty.
-  /// Returns true if the download was removed (completed or cancelled), false if still in progress.
-  func updateActiveDownload(
-    modelId: String,
-    modify: (inout ActiveDownload) -> Void
-  ) -> Bool {
-    guard var aggregate = activeDownloads[modelId] else { return false }
-
-    modify(&aggregate)
-
-    if aggregate.isEmpty {
-      activeDownloads.removeValue(forKey: modelId)
-      return true
-    } else {
-      activeDownloads[modelId] = aggregate
-      return false
+      // Save each file's state as it stands, so a resume picks up from here
+      // rather than from the last periodic save, and close its handle
+      // synchronously so the partial file isn't held open. A file being
+      // verified was saved and closed when verification began -- and when it
+      // failed verification, its bytes and state are gone, and saving would
+      // bring the state back.
+      for writer in download.writers.values where !writer.isFinalizing {
+        writer.saveState()
+        writer.closeHandle()
+      }
     }
   }
 
@@ -862,15 +994,20 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       pausedDownloads.removeValue(forKey: modelId)
       HFCache.removePartials(cacheDir: UserSettings.hfCacheDirectory, modelId: modelId)
     case .pause(let resumeOnReconnect):
-      let bytes = HFCache.partialBytes(
+      let progress = HFCache.partialProgress(
         cacheDir: UserSettings.hfCacheDirectory, modelId: modelId)
-      if bytes > 0, let model {
+      if progress.done > 0, let model {
         pausedDownloads[modelId] = PausedDownload(
-          model: model, bytesOnDisk: bytes, resumeOnReconnect: resumeOnReconnect)
+          model: model, bytesOnDisk: progress.done, totalBytes: progress.total,
+          resumeOnReconnect: resumeOnReconnect)
       } else {
         // Failure path already wiped the partials (e.g. 404, hash mismatch) — nothing
-        // to resume, so don't leave a ghost entry in pausedDownloads.
+        // to resume, so don't leave a ghost entry in pausedDownloads. Remove the
+        // partial dir too: the hash-mismatch path deletes only the failed file, and
+        // the placeholder left beside it would bring the row back, at 0 bytes, on
+        // the next cache scan.
         pausedDownloads.removeValue(forKey: modelId)
+        HFCache.removePartials(cacheDir: UserSettings.hfCacheDirectory, modelId: modelId)
       }
     }
 
@@ -895,23 +1032,17 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     )
   }
 
-  /// Recomputes the aggregate progress for a model from its per-task writer state.
+  /// Recomputes the aggregate progress for a model from its per-file writer state.
   /// Safe to call from the main actor at any time.
   func refreshProgress(modelId: String) {
     guard var download = activeDownloads[modelId] else { return }
-    let taskIds = Array(download.tasks.keys)
-    let (active, expected) = writerTable.sync { writers -> (Int64, Int64) in
-      var a: Int64 = 0
-      var e: Int64 = 0
-      for id in taskIds {
-        if let w = writers[id] {
-          a += w.bytesWritten
-          e += w.totalExpected > 0 ? w.totalExpected : w.bytesWritten
-        }
-      }
-      return (a, e)
-    }
-    download.refreshProgress(activeBytes: active, expectedActiveBytes: expected)
+    let writers = Array(download.writers.values)
+    // Read without the table's lock: it's held through every disk write, and
+    // this runs on the main actor at 10 Hz (see `PartialWriter.bytesDone`).
+    let done = writers.reduce(0) { $0 + $1.bytesDone }
+    let size = writers.reduce(0) { $0 + $1.size }
+    download.isVerifying = !writers.isEmpty && done == size
+    download.refreshProgress(activeBytes: done, expectedActiveBytes: size)
     activeDownloads[modelId] = download
   }
 

@@ -65,6 +65,32 @@ enum HFCache {
     return components[5...].joined(separator: "/")
   }
 
+  /// Splits a snapshot path (`…/snapshots/{commit}/{relative path}`) into its
+  /// commit and the repo-relative path. Nil for a path outside a snapshot.
+  static func snapshotLocation(of path: String) -> (commit: String, relativePath: String)? {
+    guard let range = path.range(of: "/snapshots/") else { return nil }
+    let parts = path[range.upperBound...].split(separator: "/", maxSplits: 1)
+    guard parts.count == 2 else { return nil }
+    return (String(parts[0]), String(parts[1]))
+  }
+
+  /// The blob a snapshot symlink points at, by name -- the file's SHA256 for
+  /// every LFS file (GGUFs all are). Nil when `path` isn't a symlink.
+  static func blobName(ofSymlink path: String) -> String? {
+    guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
+      return nil
+    }
+    return URL(fileURLWithPath: dest).lastPathComponent
+  }
+
+  /// Whether `blobs/{hash}` is on disk -- the content is in the cache, so a
+  /// snapshot needing it can link it instead of downloading it.
+  static func blobExists(cacheDir: URL, repoDir: String, hash: String) -> Bool {
+    FileManager.default.fileExists(
+      atPath: cacheDir.appendingPathComponent(repoDir)
+        .appendingPathComponent("blobs").appendingPathComponent(hash).path)
+  }
+
   /// Directory that holds in-progress `.partial` files for a model.
   /// Lives under the HF cache so promoting `.partial` → `blobs/<hash>` stays on the
   /// same filesystem (moveItem is atomic).
@@ -98,13 +124,30 @@ enum HFCache {
     }
   }
 
-  /// Sum of `.partial` file sizes in a single model's staging dir.
+  /// Bytes downloaded so far across a single model's `.partial` files.
   /// Returns 0 if the dir doesn't exist or contains no `.partial` files.
+  static func partialBytes(cacheDir: URL, modelId: String) -> Int64 {
+    partialProgress(cacheDir: cacheDir, modelId: modelId).done
+  }
+
+  /// Bytes downloaded so far (`done`) and the full size of the files being
+  /// downloaded (`total`), across a single model's `.partial` files. Both 0
+  /// if the dir doesn't exist or contains no `.partial` files.
+  ///
+  /// `total` is what a paused update fetches -- only the changed files have
+  /// partials -- so its row can show it after a relaunch, before the update
+  /// check has said what changed. Every file's state, with its size, is saved
+  /// before its first byte, so all of an update's files are counted.
+  ///
+  /// Counts from each file's saved segment state (`PartialState`): a
+  /// `.partial` fills at several offsets at once, so its length is no measure.
+  /// One without saved state was written front to back by an earlier app
+  /// version, so there the length is the count.
   ///
   /// Walks recursively — some HF repos nest GGUFs in per-quant subdirs
   /// (e.g. `Q4_K_M/model.gguf`), and the partial layout mirrors the repo
   /// layout, so partials can live one level deep.
-  static func partialBytes(cacheDir: URL, modelId: String) -> Int64 {
+  static func partialProgress(cacheDir: URL, modelId: String) -> (done: Int64, total: Int64) {
     let dir = partialDir(cacheDir: cacheDir, modelId: modelId)
     let fm = FileManager.default
     guard
@@ -113,8 +156,9 @@ enum HFCache {
         includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey],
         options: [.skipsHiddenFiles]
       )
-    else { return 0 }
+    else { return (0, 0) }
 
+    var done: Int64 = 0
     var total: Int64 = 0
     for case let url as URL in enumerator {
       guard url.pathExtension == "partial" else { continue }
@@ -122,9 +166,16 @@ enum HFCache {
         let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
         vals.isRegularFile == true
       else { continue }
-      total += Int64(vals.fileSize ?? 0)
+      if let state = PartialState.load(for: url) {
+        done += state.bytesDone
+        total += state.size
+      } else {
+        // An earlier version's partial: its length is what's done, and its
+        // full size isn't on disk, so it adds nothing to the total.
+        done += Int64(vals.fileSize ?? 0)
+      }
     }
-    return total
+    return (done, total)
   }
 
   /// File name of the per-download placeholder dropped next to a model's
@@ -203,6 +254,9 @@ enum HFCache {
     /// Repo commit hash from the X-Repo-Commit header.
     /// Nil if the header is missing.
     let commitHash: String?
+    /// File size in bytes, from X-Linked-Size (sent for LFS and regular files
+    /// alike) or a 200's Content-Length. Nil if neither is there.
+    let size: Int64?
   }
 
   /// A download refused because the repo is gated and the request doesn't
@@ -230,7 +284,7 @@ enum HFCache {
     }
   }
 
-  /// Fetches blob hash and commit hash for multiple files via HEAD requests.
+  /// Fetches blob hash, commit hash and size for multiple files via HEAD requests.
   ///
   /// HF serves `X-Linked-Etag` (blob SHA256) and `X-Repo-Commit` (commit hash) in
   /// the response to the resolve URL. We use a same-host redirect delegate to prevent
@@ -285,7 +339,13 @@ enum HFCache {
       }()
 
       let commitHash = httpResponse.value(forHTTPHeaderField: "X-Repo-Commit")
-      results[url] = FileMetadata(blobHash: blobHash, commitHash: commitHash)
+      // An LFS file's response is the redirect to the CDN, whose Content-Length
+      // is the redirect body's -- so it only counts on a 200.
+      let size =
+        httpResponse.value(forHTTPHeaderField: "X-Linked-Size").flatMap { Int64($0) }
+        ?? (httpResponse.statusCode == 200
+          ? httpResponse.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) } : nil)
+      results[url] = FileMetadata(blobHash: blobHash, commitHash: commitHash, size: size)
     }
 
     return results
@@ -395,18 +455,13 @@ enum HFCache {
   }
 
   /// Lowercase hex of a SHA256 digest -- the form HF names blobs by.
-  ///
-  /// The resumable download path hashes incrementally with CryptoKit's
-  /// `SHA256`: bytes are streamed into the hasher as they're written to the
-  /// `.partial` file (and any existing prefix is re-hashed once at resume time,
-  /// see `feedHasher`), so the digest is ready at completion without a second
-  /// full-file pass.
   static func hex(_ digest: SHA256.Digest) -> String {
     digest.map { String(format: "%02x", $0) }.joined()
   }
 
   /// Feeds the entire contents of `fileURL` into `hasher` in 1 MB chunks.
-  /// Used on resume to reconstruct the running hash over the existing `.partial` prefix.
+  /// Used to verify a finished download: its segments land out of order, so
+  /// the file can only be hashed once it's all there (~3 GB/s on an M5 Max).
   static func feedHasher(_ hasher: inout SHA256, from fileURL: URL) throws {
     let handle = try FileHandle(forReadingFrom: fileURL)
     defer { try? handle.close() }
@@ -431,7 +486,7 @@ enum HFCache {
   /// sidecars with it -- the scan would then pair the other with nothing, and
   /// it'd lose image input (or drafting) without a word.
   static func deleteModelFiles(
-    cacheDir: URL, repoDir: String, paths: ResolvedPaths, keeping inUse: [String]
+    cacheDir: URL, repoDir: String, paths: [String], keeping inUse: [String]
   ) throws {
     let fm = FileManager.default
     var blobsToDelete: Set<String> = []
@@ -441,7 +496,7 @@ enum HFCache {
     let keptBlobs = Set(inUse.compactMap(blobPath(ofSymlink:)))
 
     // Collect blob paths by following symlinks
-    for path in paths.allPaths where !keptPaths.contains(path) {
+    for path in paths where !keptPaths.contains(path) {
       // Check if it's a symlink and resolve the blob
       if let blob = blobPath(ofSymlink: path) {
         blobsToDelete.insert(blob)
@@ -465,6 +520,44 @@ enum HFCache {
     // Clean up empty directories
     let repoBase = cacheDir.appendingPathComponent(repoDir)
     cleanEmptyDirs(at: repoBase)
+  }
+
+  /// Removes a model's files from every snapshot of its repo except `commit`,
+  /// the one it now lives in. After a model update, that's the replaced
+  /// version -- which the scan could otherwise keep picking, and which holds
+  /// the disk space the update was meant to give back; after a cancelled one,
+  /// it's the links the update made in its new snapshot.
+  ///
+  /// `relativePaths` are the model's files, repo-relative. Their copies in
+  /// `commit` are kept, and so is anything in `inUse` (the other installed
+  /// models' paths), as for a delete: a sidecar another quant shares stays,
+  /// and so does a blob the kept snapshot still links.
+  static func removeOtherSnapshotCopies(
+    cacheDir: URL, repoDir: String, relativePaths: [String], commit: String,
+    keeping inUse: [String]
+  ) throws {
+    let snapshotsDir = cacheDir.appendingPathComponent(repoDir)
+      .appendingPathComponent("snapshots")
+    let fm = FileManager.default
+    guard let commits = try? fm.contentsOfDirectory(atPath: snapshotsDir.path) else { return }
+
+    let kept = relativePaths.map {
+      snapshotsDir.appendingPathComponent(commit).appendingPathComponent($0).path
+    }
+    var stale: [String] = []
+    for other in commits where other != commit {
+      for relativePath in relativePaths {
+        let path = snapshotsDir.appendingPathComponent(other).appendingPathComponent(relativePath)
+          .path
+        // `fileExists` follows the link, so a dangling one is caught by the second check.
+        if fm.fileExists(atPath: path) || blobName(ofSymlink: path) != nil {
+          stale.append(path)
+        }
+      }
+    }
+    guard !stale.isEmpty else { return }
+    try deleteModelFiles(
+      cacheDir: cacheDir, repoDir: repoDir, paths: stale, keeping: inUse + kept)
   }
 
   /// The absolute path of the blob a snapshot symlink points at, nil when
@@ -529,13 +622,26 @@ enum HFCache {
         continue
       }
 
-      // Track which model IDs we've already found in this repo
-      // (same model may appear in multiple snapshots)
-      var seenIds: Set<String> = []
+      // The same model can be in more than one snapshot -- in the middle of
+      // an update, it's in the old one and, file by file, the new one. Keep
+      // the copy with the most files: a half-updated snapshot (say, the
+      // weights without their mmproj yet) then can't win over the complete
+      // one, which a first-listed rule left to the order the directory lists
+      // in. A shard group only counts once complete (below), so it can't
+      // either. Complete in both is the moment the update finishes, before the
+      // old copy is removed -- either is right then.
+      var found: [String: (entry: Model, paths: ResolvedPaths)] = [:]
+      func keep(_ result: (entry: Model, paths: ResolvedPaths)) {
+        if let existing = found[result.entry.id],
+          existing.paths.allPaths.count >= result.paths.allPaths.count
+        {
+          return
+        }
+        found[result.entry.id] = result
+      }
 
       // Check all snapshot commits, not just the first — a repo may have
-      // multiple commits with different files. `seenIds` keeps duplicates out
-      // of the result list.
+      // multiple commits with different files.
       for commit in commits {
         let snapshotDir = snapshotsDir.appendingPathComponent(commit)
         // `allFiles` keeps the sidecars the runnable list drops -- the sidecar
@@ -564,8 +670,8 @@ enum HFCache {
           if let result = buildSideloadedEntry(
             repoDir: repoDir, filename: filename, shardFiles: nil,
             snapshotDir: snapshotDir, siblings: allFiles, fm: fm
-          ), seenIds.insert(result.entry.id).inserted {
-            results.append(result)
+          ) {
+            keep(result)
           }
         }
 
@@ -586,11 +692,12 @@ enum HFCache {
           if let result = buildSideloadedEntry(
             repoDir: repoDir, filename: firstShard, shardFiles: sorted,
             snapshotDir: snapshotDir, siblings: allFiles, fm: fm
-          ), seenIds.insert(result.entry.id).inserted {
-            results.append(result)
+          ) {
+            keep(result)
           }
         }
       }
+      results.append(contentsOf: found.values)
     }
 
     return results
@@ -702,14 +809,17 @@ enum HFCache {
     // for every arch it supports, so its absence marks a non-LLM sharing the
     // cache (speech-to-text models dropped there by other apps, say). Those get
     // skipped -- we can't serve them, and their memory estimates are nonsense.
-    let ctxWindow: Int
-    switch GGUFMetadata.contextLength(path: snapshotDir.appendingPathComponent(filename).path) {
-    case .some(.some(let length)): ctxWindow = length
-    case .some(.none): return nil  // header parsed, key absent -- not an LLM
-    case .none: ctxWindow = 131_072  // header unparseable -- fall back
-    }
-
     let mainFilePath = snapshotDir.appendingPathComponent(filename).path
+    // Parsed once and asked everything below (nil = header unparseable).
+    let metadata = GGUFMetadata.read(path: mainFilePath)
+
+    let ctxWindow: Int
+    if let metadata {
+      guard let length = metadata.contextLength else { return nil }  // not an LLM
+      ctxWindow = length
+    } else {
+      ctxWindow = 131_072  // header unparseable -- fall back
+    }
 
     // A sidecar draft head shipped beside the main weights, if any -- DFlash
     // before MTP, quant-matched to the main (see `SidecarPicker.draftHead`).
@@ -725,21 +835,23 @@ enum HFCache {
     // stay conservative: wrongly emitting `spec-type = draft-mtp` for a
     // headless model makes llama-server fail to load it entirely.
     let hasEmbeddedHead =
-      GGUFMetadata.hasEmbeddedMTPHead(path: mainFilePath)
+      metadata?.hasEmbeddedMTPHead
       ?? fileHasMTPHead(URL(fileURLWithPath: filename).lastPathComponent)
 
     // Decision and embedding models don't chat -- they answer `/v1/systemone`
     // and `/v1/embeddings`. The menu hides chat actions for them, and
     // `models.ini` tags them apart and turns embeddings on (see
     // `ModelManager.generatedModelSections`).
-    let kind = GGUFMetadata.kind(path: mainFilePath)
+    // An unparseable header reads as a chat model -- the behavior every model
+    // had before kinds existed.
+    let kind = metadata?.kind ?? .chat
     // Models llama.cpp takes in one batch per input (see
     // `ResolvedPaths.batchesWholeInput`): embedding models, and the decision
     // types it scores from the embeddings output in a single pass.
     let batchesWholeInput =
       kind == .embedding
       || (kind == .decision
-        && ["laya", "clef", "lfm2-d1-omni"].contains(GGUFMetadata.decisionType(path: mainFilePath)))
+        && ["laya", "clef", "lfm2-d1-omni"].contains(metadata?.decisionType))
 
     let entry = Model(
       id: modelId,
@@ -755,7 +867,7 @@ enum HFCache {
       // markers. When its header can't be read, assume images: the common
       // case, and how a projector was read before its header was checked.
       scannedMediaInputs: mmprojFile.map {
-        GGUFMetadata.projectorInputs(path: $0) ?? Model.MediaInputs(image: true, audio: false)
+        GGUFMetadata.read(path: $0)?.projectorInputs ?? Model.MediaInputs(image: true, audio: false)
       },
       kind: kind
     )
