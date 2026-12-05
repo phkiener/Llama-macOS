@@ -1,5 +1,4 @@
 import AppKit
-import Sentry
 
 /// Presents app-modal panels with Sentry's app-hang reporting suspended for the
 /// duration, so an intentional block doesn't get reported as a freeze.
@@ -56,14 +55,8 @@ enum ModalPresentation {
     @discardableResult
     static func run<T>(_ body: () -> T) -> T {
         depth += 1
-        if depth == 1 {
-            SentrySDK.pauseAppHangTracking()
-        }
         defer {
             depth -= 1
-            if depth == 0 {
-                SentrySDK.resumeAppHangTracking()
-            }
         }
         return body()
     }

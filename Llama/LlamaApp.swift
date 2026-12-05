@@ -1,5 +1,4 @@
 import AppKit
-import Sentry
 import SwiftUI
 import os.log
 
@@ -74,40 +73,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     // Enable visual debugging if LB_DEBUG_UI is set
     NSView.swizzleDebugBehavior()
-
-    // Initialize Sentry for error reporting (release builds only)
-    #if !DEBUG
-      SentrySDK.start { options in
-        options.dsn =
-          "https://9a490c1c8715f73a0db5f65890165602@o509420.ingest.us.sentry.io/4510221602914304"
-        options.debug = false
-        options.releaseName = AppInfo.shortVersion
-        options.environment = AppInfo.shortVersion == "0.0.0" ? "internal" : "production"
-
-        // Disable Sentry's auto-instrumented HTTP client error capture. ModelManager
-        // already captures Hugging Face failures manually with richer context
-        // (modelId, url), and the auto-instrumentation fires repeatedly per logical
-        // failure (e.g. range request retries) creating large amounts of duplicate
-        // noise. We have no other external HTTP endpoints worth auto-capturing.
-        options.enableCaptureFailedRequests = false
-
-        // Filter out non-actionable network errors globally so they don't use up quota
-        options.beforeSend = { event in
-          if isSystemOnlyAppHang(event) { return nil }
-          if let error = event.error as NSError? {
-            let ignoredCodes = [
-              NSURLErrorCancelled,
-              NSURLErrorNotConnectedToInternet,
-              NSURLErrorNetworkConnectionLost,
-            ]
-            if error.domain == NSURLErrorDomain && ignoredCodes.contains(error.code) {
-              return nil  // Drop this event
-            }
-          }
-          return event
-        }
-      }
-    #endif
 
     logger.info("Llama starting up")
 

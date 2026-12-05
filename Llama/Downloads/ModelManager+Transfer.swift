@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import Sentry
 import os.log
 
 /// The transfer engine behind `ModelManager.downloadModel`: URLSession delegate
@@ -145,7 +144,6 @@ extension ModelManager {
         // Captured here, behind the guard above, so a failure that hits every
         // segment at once is reported once. The SDK config in LlamaApp
         // filters common noise.
-        SentrySDK.capture(error: error)
         self.logger.error("Model download failed: \(error.localizedDescription)")
 
         // Transient network errors (timeout, connection lost, offline) are
@@ -328,7 +326,6 @@ extension ModelManager {
   ) {
     DispatchQueue.main.async { [weak self] in
       guard let self, self.activeDownloads[model.id] != nil else { return }
-      if let error { SentrySDK.capture(error: error) }
       self.failDownload(model: model, reason: reason)
     }
   }

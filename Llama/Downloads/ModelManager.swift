@@ -1,6 +1,5 @@
 import Foundation
 import Network
-import Sentry
 import os.log
 
 /// Represents the current status of a model
