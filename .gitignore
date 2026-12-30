@@ -1,4 +1,3 @@
-_*
 .*
 !.github/
 
@@ -10,5 +9,3 @@ _*
 
 build
 xcuserdata
-
-ref

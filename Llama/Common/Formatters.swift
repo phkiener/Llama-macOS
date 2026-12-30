@@ -32,9 +32,9 @@ enum Format {
   /// Examples: 131_072 → "128k", 262_144 → "256k", 32_768 → "32k", 4_096 → "4k"
   /// Omits decimal point when fractional part is zero (e.g., "4k" not "4.0k").
   /// Uses binary units since context lengths represent memory allocation.
-  static func tokens(_ tokens: Int) -> String {
+  private static func tokens(_ tokens: Int) -> String {
     if tokens >= 1_048_576 {
-      return formatDecimal(Double(tokens) / 1_048_576.0, unit: "m")
+      return formatDecimal(Double(tokens) / 1_048_576.0, unit: "M")
     } else if tokens >= 10_240 {
       return String(format: "%.0fk", Double(tokens) / 1_024.0)
     } else if tokens >= 1_024 {
@@ -56,16 +56,6 @@ enum Format {
     return tokens(value)
   }
 
-  // MARK: - Memory Formatting (binary: 1 GB = 1024 MB)
-
-  /// Formats binary megabytes as gigabytes with one decimal (e.g., "3.1 GB" from 3174 MB).
-  /// Omits decimal point when fractional part is zero (e.g., "4 GB" not "4.0 GB").
-  /// Uses binary units (1 GB = 1024 MB) to match Activity Monitor and system memory reporting.
-  static func memory(mb: UInt64) -> String {
-    let gb = Double(mb) / 1024.0
-    return formatDecimal(gb, unit: " GB")
-  }
-
   // MARK: - Private Helpers
 
   /// Formats a value with one decimal place, omitting ".0" for whole numbers.
@@ -82,7 +72,7 @@ enum Format {
   /// Tags render as bare dimmed text (in `modelName`, not through this
   /// enum). A solid inverse params chip was also tried: fine on a few rows,
   /// but 10+ rows compound into a heavy column of dark badges.
-  enum ChipStyle {
+  private enum ChipStyle {
     case squared
     case rounded
   }
@@ -221,19 +211,16 @@ extension Format {
   /// ("Requires a Mac with 32 GB+ of memory") or a failed load ("Couldn’t load")
   /// For sideloaded models awaiting their MemProfile: "3.1 GB  ∣  estimating..."
   ///
-  /// `updateAvailable` ends the line with "Update" in the accent color -- the
-  /// model's files changed on Hugging Face (see `ModelManager+Updates`). The
-  /// model page has the action; the row only flags it.
+  /// `updateAvailable` ends the line with "Update available" -- the model's
+  /// files changed on Hugging Face (see `ModelManager+Updates`). The model page
+  /// has the action; the row only flags it, so it's worded as a status and
+  /// not tinted: a bare "Update" in the accent color read as a link that did
+  /// nothing when clicked.
   static func modelMetadata(
     for model: Model,
     note: String? = nil,
     updateAvailable: Bool = false
   ) -> NSAttributedString {
-    let result = NSMutableAttributedString()
-
-    // Prevents letter spacing compression before truncation
-    let paragraphStyle = Theme.noTighteningParagraphStyle
-
     // The whole metadata line reads as secondary context, so values and units
     // share one dimmed color. Uses the proportional secondary font -- this line
     // is static, so it doesn't need the tabular digits the live download
@@ -241,45 +228,36 @@ extension Format {
     let secondaryAttributes: [NSAttributedString.Key: Any] = [
       .font: Theme.Fonts.secondary,
       .foregroundColor: Theme.Colors.textSecondary,
-      .paragraphStyle: paragraphStyle,
+      .paragraphStyle: Theme.noTighteningParagraphStyle,
     ]
 
     if let note {
-      result.append(NSAttributedString(string: note, attributes: secondaryAttributes))
-    } else {
-      // File size
-      result.append(NSAttributedString(string: model.totalSize, attributes: secondaryAttributes))
-
-      // Pipe separator
-      result.append(NSAttributedString(string: "  ∣  ", attributes: secondaryAttributes))
-
-      // Context tier or status for sideloaded models pending/failed MemProfile
-      if model.ctxBytesPer1kTokens == 0 {
-        result.append(NSAttributedString(string: "estimating...", attributes: secondaryAttributes))
-      } else if model.ctxBytesPer1kTokens < 0 {
-        result.append(NSAttributedString(string: "4k ctx", attributes: secondaryAttributes))
-      } else if let overridden = UserModelOverrides.overriddenCtxSize(for: model.id) {
-        // The user pinned ctx-size in models.user.ini, so the effective tier
-        // below is not what the server is running. Show the real value.
-        result.append(
-          NSAttributedString(
-            string: "\(Format.ctxOverride(overridden)) ctx", attributes: secondaryAttributes))
-      } else if let tier = model.effectiveCtxTier {
-        // Show only the device-fit tier (e.g. "4k ctx"). The model's native max
-        // and projected memory usage are available on the model page, so the
-        // collapsed row stays focused on the current choice.
-        result.append(NSAttributedString(string: tier.label, attributes: secondaryAttributes))
-      }
-
-      if updateAvailable {
-        result.append(NSAttributedString(string: "  ∣  ", attributes: secondaryAttributes))
-        var accent = secondaryAttributes
-        accent[.foregroundColor] = NSColor.controlAccentColor
-        result.append(NSAttributedString(string: "Update", attributes: accent))
-      }
+      return NSAttributedString(string: note, attributes: secondaryAttributes)
     }
 
-    return result
+    var parts = [model.totalSize]
+
+    // Context tier or status for sideloaded models pending/failed MemProfile
+    if model.ctxBytesPer1kTokens == 0 {
+      parts.append("estimating...")
+    } else if model.ctxBytesPer1kTokens < 0 {
+      parts.append("4k ctx")
+    } else if let overridden = UserModelOverrides.overriddenCtxSize(for: model.id) {
+      // The user pinned ctx-size in models.user.ini, so the effective tier
+      // below is not what the server is running. Show the real value.
+      parts.append("\(Format.ctxOverride(overridden)) ctx")
+    } else if let tier = model.effectiveCtxTier {
+      // Show only the device-fit tier (e.g. "4k ctx"). The model's native max
+      // and projected memory usage are available on the model page, so the
+      // collapsed row stays focused on the current choice.
+      parts.append(tier.label)
+    }
+
+    if updateAvailable {
+      parts.append("Update available")
+    }
+
+    return NSAttributedString(string: parts.joined(separator: "  ∣  "), attributes: secondaryAttributes)
   }
 
   /// Formats a model's row title: the parsed view of its id

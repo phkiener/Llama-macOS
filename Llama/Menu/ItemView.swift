@@ -17,6 +17,8 @@ class ItemView: NSView {
   var highlightEnabled: Bool { true }
   /// Called whenever the selection highlight changes.
   func highlightDidChange(_ highlighted: Bool) {}
+  /// Override to refresh live content in place without rebuilding the menu.
+  func refresh() {}
 
   override init(frame frameRect: NSRect) {
     super.init(frame: frameRect)
@@ -43,6 +45,10 @@ class ItemView: NSView {
       trailing: Layout.innerHorizontalPadding,
       bottom: Layout.verticalPadding
     )
+
+    // Pin every menu row to the current menu width so subclasses don't repeat it
+    // and long labels truncate instead of widening the menu.
+    widthAnchor.constraint(equalToConstant: Layout.menuWidth).isActive = true
   }
 
   // MARK: - Highlight handling
@@ -54,6 +60,15 @@ class ItemView: NSView {
     isHighlighted = shouldHighlight
     backgroundView.setHighlight(shouldHighlight, cornerRadius: Layout.cornerRadius)
     highlightDidChange(shouldHighlight)
+  }
+
+  /// Whether the mouse pointer is over this row right now -- read from the
+  /// current pointer position rather than tracking areas, so it stays right
+  /// even when AppKit drops an enter/exit event.
+  var containsPointer: Bool {
+    guard let window else { return false }
+    let point = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
+    return bounds.contains(point)
   }
 
   // MARK: - Helpers
@@ -76,11 +91,8 @@ class ItemView: NSView {
   /// there is one (see `SafariWebApp`), otherwise in the default browser, and
   /// closes the menu.
   func openChat(_ url: URL) {
-    if SafariWebApp.open(url) {
-      dismissMenu()
-    } else {
-      openInBrowser(url)
-    }
+    SafariWebApp.open(url)
+    dismissMenu()
   }
 
   /// Dismisses the enclosing menu. Our menu items are disabled so clicks don't
@@ -100,12 +112,10 @@ class ItemView: NSView {
   @discardableResult
   func addGesture(
     to view: NSView? = nil,
-    action: Selector,
-    buttonMask: Int = 0x1
+    action: Selector
   ) -> NSClickGestureRecognizer {
     let targetView = view ?? self
     let click = NSClickGestureRecognizer(target: self, action: action)
-    click.buttonMask = buttonMask
     targetView.addGestureRecognizer(click)
     return click
   }

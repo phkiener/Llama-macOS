@@ -254,6 +254,8 @@ class ModelManager: NSObject, URLSessionDataDelegate {
         gatedError = error as? HFCache.GatedRepoError
       }
       await MainActor.run {
+        // A cancelled or replaced download no longer owns this metadata result.
+        guard self.activeDownloads[modelId]?.progress === progress else { return }
         guard let plan else {
           self.failDownload(
             model: model,
@@ -262,9 +264,6 @@ class ModelManager: NSObject, URLSessionDataDelegate {
           )
           return
         }
-        // The placeholder entry may be gone if the user cancelled during the
-        // async metadata fetch; if so, this is a no-op and startDownloadTasks
-        // bails on the missing plan below.
         self.activeDownloads[modelId]?.plan = plan
         self.logger.info("HF download plan ready for \(model.displayName): \(plan.repoDir)")
         let unlinked = self.linkCachedFiles(for: model, plan: plan, downloading: filesToDownload)
@@ -306,7 +305,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // Reuse the placeholder entry `downloadModel` registered — it already carries
     // the plan and the resumed-bytes-seeded progress, so the row never flashes
     // back to 0% while the tasks spin up.
-    guard let plan = activeDownloads[modelId]?.plan else {
+    guard let download = activeDownloads[modelId], let plan = download.plan else {
       logger.error("Missing HF download plan when starting tasks for \(model.displayName)")
       tearDownActiveDownload(modelId: modelId, outcome: .pause(resumeOnReconnect: false))
       return
@@ -327,14 +326,15 @@ class ModelManager: NSObject, URLSessionDataDelegate {
         // Couldn't open one of the partials — abort the whole model
         // download and close any handles we did open so we don't leak them.
         for writer in writers { writer.closeHandle() }
+        guard activeDownloads[modelId]?.progress === download.progress else { return }
         failDownload(
           model: model,
           reason: "Couldn't open staging file: \(error.localizedDescription)")
         return
       }
 
-      // Cancelled or paused while the files were being opened.
-      guard activeDownloads[modelId] != nil else {
+      // A restart of the same model has new writers and must not adopt these.
+      guard activeDownloads[modelId]?.progress === download.progress else {
         for writer in writers { writer.closeHandle() }
         return
       }
@@ -501,10 +501,18 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   }
 
   /// Whether the model is on disk and runnable -- true for an installed model
-  /// in the middle of an update too, unlike `isInstalled`, which follows the
-  /// row's status.
+  /// in the middle of an update too, unlike `status(for:) == .installed`,
+  /// which reports `.downloading` / `.paused` while an update is in flight.
   func hasInstalledFiles(_ model: Model) -> Bool {
     downloadedModels.contains(where: { $0.id == model.id })
+  }
+
+  /// Whether an installed model is downloading or has paused an update: its
+  /// files are on disk and in use while new ones are fetched (see
+  /// `ModelManager+Updates`).
+  func isUpdating(_ model: Model) -> Bool {
+    hasInstalledFiles(model)
+      && (activeDownloads[model.id] != nil || pausedDownloads[model.id] != nil)
   }
 
   /// Whether an in-flight download has all its bytes and is verifying them
@@ -625,7 +633,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     let useLargeBatch = Double(SystemMemory.memoryMb) / 1024.0 >= 32.0
 
     for model in downloadedModels {
-      // Use the effective tier (user selection or max compatible)
+      // Use the effective tier (user selection or default)
       guard let tier = model.effectiveCtxTier else { continue }
 
       guard let paths = resolvedPaths[model.id] else { continue }
@@ -646,7 +654,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       // MTP head embedded in the main weights (reused via its own MTP context,
       // no draft file). Sidecar wins when both look present. Each kind gets
       // its own draft depth (`DraftHead.draftNMax`).
-      if let draftKind = paths.draftSidecarKind ?? (paths.usesMTP ? .mtp : nil) {
+      if let draftKind = model.draftHead {
         section.set("spec-type", draftKind.specType)
         if let sidecar = paths.draftSidecarFile {
           section.set("spec-draft-model", sidecar)
@@ -681,7 +689,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       // increase the physical batch size"). Left at the defaults that's 512
       // tokens (2048 with the large ubatch above), well under the context.
       // Sizing both batches to the context makes the context the real input
-      // limit. It costs memory, so these models stay at the default context
+      // limit. It costs memory, so these models stay at 4k
       // (see `Model.effectiveCtxTier`). A `ctx-size` in models.user.ini is
       // followed, so raising it there raises the input limit with it.
       if paths.batchesWholeInput {
@@ -701,6 +709,9 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// Active mem-profile enrichment task. Cancelled on refresh to avoid stale updates.
   private var memProfileTask: Task<Void, Never>?
 
+  // A slower scan must not overwrite the results of a newer refresh.
+  private var scanGeneration = 0
+
   /// Everything one cache scan produces, ready to be applied to state.
   private struct ScanResult {
     var models: [Model]
@@ -711,12 +722,7 @@ class ModelManager: NSObject, URLSessionDataDelegate {
 
   /// The scan itself: pure disk work, no state touched, so it can run on the
   /// main actor at launch or off it for every later refresh.
-  ///
-  /// `downloadingIds` are the downloads running at the time, whose partials
-  /// the cleanup below must leave alone.
-  nonisolated private static func scan(
-    cacheDir hfCacheDir: URL, downloadingIds: Set<String>
-  ) -> ScanResult {
+  nonisolated private static func scan(cacheDir hfCacheDir: URL) -> ScanResult {
     let discovered = HFCache.scanForSideloaded(cacheDir: hfCacheDir)
 
     // Apply cached mem-profile when available; queue the rest for async probing.
@@ -734,14 +740,6 @@ class ModelManager: NSObject, URLSessionDataDelegate {
       resolvedPaths[entry.id] = paths
       models.append(entry)
     }
-
-    // Garbage-collect partial dirs whose target is now installed -- except
-    // an update's, which is an installed model's by definition: one running,
-    // or one paused with bytes to resume from.
-    let finishedIds = Set(models.map(\.id)).subtracting(downloadingIds).filter {
-      HFCache.partialBytes(cacheDir: hfCacheDir, modelId: $0) == 0
-    }
-    HFCache.cleanInstalledPartials(cacheDir: hfCacheDir, installedIds: finishedIds)
 
     // Rehydrate paused rows for downloads interrupted in a previous session:
     // decode each on-disk placeholder back into a `Model` and pair it with its
@@ -764,16 +762,20 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// Scans the HF cache for installed models. Every model is treated as a
   /// sideloaded discovery — metadata comes from the repo dir + filename.
   func refreshDownloadedModels() {
+    scanGeneration += 1
     if applySimulatedModelsIfEnabled() { return }
 
+    let generation = scanGeneration
     let hfCacheDir = UserSettings.hfCacheDirectory
-    let downloadingIds = Set(activeDownloads.keys)
 
     // Move directory reading to background queue to avoid blocking main thread
     Task.detached { [weak self] in
-      let result = Self.scan(cacheDir: hfCacheDir, downloadingIds: downloadingIds)
+      let result = Self.scan(cacheDir: hfCacheDir)
       guard let self else { return }
-      await MainActor.run { self.apply(result) }
+      await MainActor.run {
+        guard generation == self.scanGeneration else { return }
+        self.apply(result)
+      }
     }
   }
 
@@ -793,9 +795,24 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   /// Costs roughly a second of launch on a large cache -- the menu bar icon
   /// appears that much later. Worth it for a server that starts on the config
   /// the user actually has.
+  ///
+  /// Sentry's app-hang tracking is paused meanwhile: a slow disk or a Mac short
+  /// on memory can take the scan past the 2s hang threshold, and since the
+  /// block is intentional, those reports would only use up the error quota.
   func scanNow() {
+    scanGeneration += 1
     if applySimulatedModelsIfEnabled() { return }
-    apply(Self.scan(cacheDir: UserSettings.hfCacheDirectory, downloadingIds: []))
+    let cacheDir = UserSettings.hfCacheDirectory
+    var result = Self.scan(cacheDir: cacheDir)
+
+    // No download can start during this main-actor cleanup. Background scans
+    // cannot safely delete partials using an earlier snapshot of active downloads.
+    let finishedIds = Set(result.models.map(\.id)).subtracting(activeDownloads.keys).filter {
+      HFCache.partialBytes(cacheDir: cacheDir, modelId: $0) == 0
+    }
+    HFCache.cleanInstalledPartials(cacheDir: cacheDir, installedIds: finishedIds)
+    result.paused.removeAll { finishedIds.contains($0.model.id) }
+    apply(result)
   }
 
   /// DEBUG fixture: replaces the real cache scan with a large, realistic list so
@@ -823,8 +840,8 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // rehydrated on-disk placeholders. The merge is idempotent: a download
     // paused this session has both an in-memory entry and a placeholder
     // carrying the same `Model`, and an active download's id is excluded below.
-    // Installed ids stay: those are paused updates (the scan already cleared
-    // the partials of downloads that simply finished).
+    // Installed ids stay: those are paused updates. Completion removes its
+    // partials; startup cleanup handles leftovers from an earlier session.
     let excluded = Set(activeDownloads.keys)
     pausedDownloads = pausedDownloads.filter { !excluded.contains($0.key) }
     for entry in result.paused where !excluded.contains(entry.model.id) {
@@ -860,11 +877,15 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     // subprocess is terminated when the task is cancelled.
     memProfileTask?.cancel()
 
+    let cachedLlamaPath = LlamaInstallManager.shared.currentPath
     memProfileTask = Task.detached { [weak self] in
+      guard let llamaPath = cachedLlamaPath ?? LlamaBinaries.resolve()?.path else {
+        return
+      }
       for (modelId, modelPath) in models {
         guard !Task.isCancelled else { return }
 
-        let profile = await MemProfileRunner.run(modelPath: modelPath)
+        let profile = await MemProfileRunner.run(modelPath: modelPath, llamaPath: llamaPath)
         guard !Task.isCancelled else { return }
 
         // On failure, use a sentinel (-1) in memory so the UI drops out of
@@ -922,19 +943,6 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     tearDownActiveDownload(modelId: model.id, outcome: .pause(resumeOnReconnect: false))
   }
 
-  // MARK: - Convenience Methods
-
-  /// Returns true if the model is installed (fully downloaded).
-  func isInstalled(_ model: Model) -> Bool {
-    status(for: model) == .installed
-  }
-
-  /// Returns true if the model is currently downloading.
-  func isDownloading(_ model: Model) -> Bool {
-    if case .downloading = status(for: model) { return true }
-    return false
-  }
-
   // MARK: - Helpers
 
   /// Cancels every in-flight URLSession task for a model and closes its writers.
@@ -944,20 +952,25 @@ class ModelManager: NSObject, URLSessionDataDelegate {
     for task in download.tasks.values {
       task.cancel()
     }
-    writerTable.sync { entries in
+    let stopped = writerTable.sync { entries -> [PartialWriter] in
       for key in download.tasks.keys {
         entries.removeValue(forKey: key)
       }
       // Save each file's state as it stands, so a resume picks up from here
-      // rather than from the last periodic save, and close its handle
-      // synchronously so the partial file isn't held open. A file being
-      // verified was saved and closed when verification began -- and when it
+      // rather than from the last periodic save. A file being verified was
+      // saved when verification began, and is closed there -- and when it
       // failed verification, its bytes and state are gone, and saving would
       // bring the state back.
-      for writer in download.writers.values where !writer.isFinalizing {
-        writer.saveState()
-        writer.closeHandle()
-      }
+      let writers = download.writers.values.filter { !$0.isFinalizing }
+      for writer in writers { writer.saveState() }
+      return writers
+    }
+    // Close the files off the main actor: closing can block for seconds, which
+    // froze the UI on pause. Nothing writes through these handles any more
+    // (their entries are gone), and a resume opens its own, so it doesn't
+    // matter if one stays open a little longer.
+    Task.detached(priority: .userInitiated) {
+      for writer in stopped { writer.closeHandle() }
     }
   }
 
@@ -1018,17 +1031,17 @@ class ModelManager: NSObject, URLSessionDataDelegate {
   }
 
   /// Single failure-reporting path: tears down the download (keeping partials so
-  /// the row resurfaces as paused where possible) and posts the failure alert.
+  /// the row resurfaces as paused where possible) and surfaces the failure alert.
   /// Used both by start-time failures here and by the transfer engine's
   /// delegate-queue failure handler (via a main-actor hop).
   func failDownload(model: Model, reason: String) {
     logger.error("Model download failed (\(reason)) for model: \(model.displayName)")
     tearDownActiveDownload(modelId: model.id, outcome: .pause(resumeOnReconnect: false))
-    NotificationCenter.default.post(
-      name: .LBModelDownloadDidFail,
-      object: self,
-      userInfo: ["model": model, "error": reason]
-    )
+    ModalPresentation.showAlert(
+      style: .warning,
+      title: "Download Failed",
+      body: "Could not download \(model.displayName).\n\n\(reason)",
+      activate: true)
   }
 
   /// Recomputes the aggregate progress for a model from its per-file writer state.

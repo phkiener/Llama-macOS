@@ -25,12 +25,13 @@ extension ModelManager {
     // before the task is resumed, so it's present by the first response unless
     // a teardown already dropped it.
     let key = ObjectIdentifier(dataTask)
-    guard let writer = writerTable.sync({ $0[key]?.writer }),
+    guard let entry = writerTable.sync({ $0[key] }),
       let http = response as? HTTPURLResponse
     else {
       completionHandler(.cancel)
       return
     }
+    let writer = entry.writer
 
     // Every request asks for a range, so 206 Partial Content is the one success.
     let status = http.statusCode
@@ -42,6 +43,22 @@ extension ModelManager {
     writerTable.sync { $0[key] = nil }
     completionHandler(.cancel)
 
+    // A server having a bad moment: retry or park like a dropped connection --
+    // no alert, and not reported to Sentry.
+    if Self.transientHTTPStatuses.contains(status) {
+      logger.warning("\(writer.filename) segment \(entry.index) got HTTP \(status)")
+      DispatchQueue.main.async { [weak self] in
+        // Same check as in `didCompleteWithError`, which skips this request
+        // now that its entry is gone: only while the download is still live.
+        guard let self,
+          self.activeDownloads[writer.modelId]?.writers[writer.url] === writer
+        else { return }
+        self.activeDownloads[writer.modelId]?.removeTask(key)
+        self.handleTransientFailure(writer: writer, segment: entry.index)
+      }
+      return
+    }
+
     let message: String
     if status == 200 {
       // The server ignored the Range header and is sending the whole file,
@@ -51,10 +68,6 @@ extension ModelManager {
       message = "Download failed: the server ignored a request for part of the file (HTTP 200)."
     } else {
       message = userMessage(forHTTPStatus: status)
-      // 401/403/404 are permanent — remove partials so a later retry doesn't replay a bad state.
-      if [401, 403, 404].contains(status) {
-        HFCache.removePartials(cacheDir: writer.cacheDir, modelId: writer.modelId)
-      }
     }
 
     // Keep Sentry error-grouping stable across releases.
@@ -65,7 +78,9 @@ extension ModelManager {
         "modelId": writer.modelId,
         "url": dataTask.originalRequest?.url?.absoluteString ?? "unknown",
       ])
-    handleDownloadFailure(model: writer.model, reason: message, error: nsErr)
+    handleDownloadFailure(
+      writer: writer, reason: message, error: nsErr,
+      discardPartials: [401, 403, 404].contains(status))
   }
 
   nonisolated func urlSession(
@@ -88,7 +103,7 @@ extension ModelManager {
       logger.error(
         "Write failed for \(failure.writer.filename): \(failure.error.localizedDescription)")
       handleDownloadFailure(
-        model: failure.writer.model,
+        writer: failure.writer,
         reason: "Couldn't save \(failure.writer.filename): \(failure.error.localizedDescription)")
       return
     }
@@ -149,13 +164,18 @@ extension ModelManager {
         // Transient network errors (timeout, connection lost, offline) are
         // resumable — the segment's bytes on disk are our resume state. Handle
         // them inline (retry or park as a paused row) rather than popping a modal.
+        // Not reported to Sentry: there's nothing to fix, and every segment
+        // reports each of its attempts, so one bad connection sent up to 32
+        // events per file (8 segments x 4 tries) and used up the error quota.
         if self.isTransientNetworkError(error as NSError) {
           self.handleTransientFailure(writer: writer, segment: entry.index)
           return
         }
 
         // Anything else (bad cert, unsupported URL, ...) is genuinely actionable:
-        // drop to a paused row and surface the failure alert.
+        // drop to a paused row and surface the failure alert. Captured behind the
+        // guard above, so a failure that hits every segment at once is reported
+        // once. The SDK config in LlamaApp filters common noise.
         self.failDownload(model: writer.model, reason: error.localizedDescription)
         return
       }
@@ -184,9 +204,9 @@ extension ModelManager {
       else { return false }
       writer.isFinalizing = true
       // Nothing writes to the file any more: record it as complete (a pause
-      // mid-verification then resumes straight into verification) and close it.
+      // mid-verification then resumes straight into verification). It's closed
+      // below, off the main actor.
       writer.saveState()
-      writer.closeHandle()
       return true
     }
     guard claimed else { return }
@@ -201,6 +221,9 @@ extension ModelManager {
     // check that the download still wants this file and the move into the cache.
     let partialURL = writer.partialURL
     Task.detached(priority: .userInitiated) { [weak self] in
+      // Closing can block for seconds, which froze the UI when it ran on the
+      // main actor. The claim above makes this the only place that closes it.
+      writer.closeHandle()
       let digest = Result { () throws -> String in
         var hasher = SHA256()
         try HFCache.feedHasher(&hasher, from: partialURL)
@@ -320,13 +343,20 @@ extension ModelManager {
   /// into `failDownload`, the single failure-reporting path. Only the first
   /// failure of a download gets through -- a cause that hits every segment
   /// (a 403, a full disk) would otherwise post an alert per segment -- and
-  /// `error`, if given, goes to Sentry behind the same guard.
+  /// `error`, if given, goes to Sentry behind the same guard. Cleanup runs on
+  /// the main actor too, so an old response can't erase a replacement's bytes.
   nonisolated private func handleDownloadFailure(
-    model: Model, reason: String, error: Error? = nil
+    writer: PartialWriter, reason: String, error: Error? = nil, discardPartials: Bool = false
   ) {
     DispatchQueue.main.async { [weak self] in
-      guard let self, self.activeDownloads[model.id] != nil else { return }
-      self.failDownload(model: model, reason: reason)
+      guard let self,
+        self.activeDownloads[writer.modelId]?.writers[writer.url] === writer
+      else { return }
+      // Permanent HTTP failures discard only the partials this attempt owns.
+      if discardPartials {
+        HFCache.removePartials(cacheDir: writer.cacheDir, modelId: writer.modelId)
+      }
+      self.failDownload(model: writer.model, reason: reason)
     }
   }
 
@@ -362,8 +392,16 @@ extension ModelManager {
     NSURLErrorNetworkConnectionLost,
     NSURLErrorNotConnectedToInternet,
     NSURLErrorCannotConnectToHost,
+    NSURLErrorCannotFindHost,
     NSURLErrorDNSLookupFailed,
+    // The TLS handshake broke off, which VPNs and proxies cause now and then.
+    // A certificate the system rejects has codes of its own and still alerts.
+    NSURLErrorSecureConnectionFailed,
   ]
+
+  /// HTTP statuses for a server or gateway that's briefly down or overloaded,
+  /// treated like a transient network failure.
+  nonisolated private static let transientHTTPStatuses: Set<Int> = [502, 503, 504]
 
   /// Whether an error is a transient, resumable network failure.
   func isTransientNetworkError(_ error: NSError) -> Bool {
@@ -378,6 +416,7 @@ extension ModelManager {
   ///   the whole model as a paused row and auto-resume when the path is restored.
   /// - attempts exhausted while online: the connection is genuinely troubled; park
   ///   as a paused row (no modal) the user can resume by hand, with a fresh budget.
+  /// Parking needs bytes on disk; a download that has none yet fails with an alert.
   func handleTransientFailure(writer: PartialWriter, segment index: Int) {
     let model = writer.model
     let modelId = model.id
@@ -396,6 +435,17 @@ extension ModelManager {
     )
     tearDownActiveDownload(
       modelId: modelId, outcome: .pause(resumeOnReconnect: !isNetworkAvailable))
+
+    // Failed before the first byte: with nothing to resume, the teardown left
+    // no paused row, so without an alert the download would just disappear.
+    // (`failDownload` tears down again, which is a no-op by now.)
+    if pausedDownloads[modelId] == nil {
+      failDownload(
+        model: model,
+        reason:
+          "Couldn't connect to Hugging Face. Check your connection (a VPN or proxy can get in the way) and try again in a few minutes."
+      )
+    }
   }
 
   /// Schedules a retry of one segment with exponential backoff. The writer is

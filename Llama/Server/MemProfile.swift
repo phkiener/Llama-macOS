@@ -23,8 +23,9 @@ struct MemProfile: Codable {
   /// of ctx). Maps to Model.residentBytes.
   /// 0 if unknown (e.g. probe failed).
   let residentBytes: Int
-  /// Schema version. Bumping invalidates on-disk caches via the Codable
-  /// keyNotFound mechanism documented at the top of this file.
+  static let currentSchemaVersion = 2
+
+  /// Schema version. Bumping invalidates on-disk caches in `MemProfileCache.get`.
   /// v2: switched from single-probe debug-table parse to two-probe -fitp affine
   ///     fit. Semantics of both above fields changed — v1 caches are discarded.
   let schemaVersion: Int
@@ -32,7 +33,7 @@ struct MemProfile: Codable {
   init(ctxBytesPer1kTokens: Int, residentBytes: Int = 0) {
     self.ctxBytesPer1kTokens = ctxBytesPer1kTokens
     self.residentBytes = residentBytes
-    self.schemaVersion = 2
+    self.schemaVersion = Self.currentSchemaVersion
   }
 }
 
@@ -56,12 +57,7 @@ enum MemProfileRunner {
   ///
   /// Takes ~2s per model (two probes). Returns nil on failure.
   /// Supports cancellation — terminates the subprocess if the Task is cancelled.
-  static func run(modelPath: String) async -> MemProfile? {
-    guard let llamaPath = LlamaBinaries.llamaPath else {
-      logger.error("llama binary not found")
-      return nil
-    }
-
+  static func run(modelPath: String, llamaPath: String) async -> MemProfile? {
     let ctxLo: UInt32 = 4096
     let ctxHi: UInt32 = 131072
 
@@ -157,12 +153,15 @@ enum MemProfileRunner {
       // Each device row is `<name> <model> <context> <compute>` — a non-numeric
       // device name followed by three ints. We require that first-token-is-text
       // shape explicitly so a stray all-numeric line (if stderr ever leaks into
-      // stdout, or the format changes) can't masquerade as a row.
+      // stdout, or the format changes) can't masquerade as a row. Columns after
+      // those are ignored: llama.cpp may append more (e.g. the bytes a model
+      // reads from disk on demand, which aren't memory it holds), and a newer
+      // Homebrew engine can bring them before the app is updated.
       var totalMib = 0
       var rowCount = 0
       for line in output.split(separator: "\n") {
         let tokens = line.split(separator: " ", omittingEmptySubsequences: true)
-        guard tokens.count == 4, Int(tokens[0]) == nil,
+        guard tokens.count >= 4, Int(tokens[0]) == nil,
           let m = Int(tokens[1]), let c = Int(tokens[2]), let cp = Int(tokens[3])
         else { continue }
         totalMib += m + c + cp
@@ -191,11 +190,14 @@ enum MemProfileCache {
 
   private static let logger = Logger(subsystem: Logging.subsystem, category: "MemProfileCache")
 
-  /// Returns the cached MemProfile for a model ID, or nil if not cached.
+  /// Returns the cached MemProfile for a model ID, or nil if not cached or stale.
   static func get(modelId: String) -> MemProfile? {
     let path = cachePath(for: modelId)
-    guard let data = try? Data(contentsOf: path) else { return nil }
-    return try? JSONDecoder().decode(MemProfile.self, from: data)
+    guard let data = try? Data(contentsOf: path),
+      let profile = try? JSONDecoder().decode(MemProfile.self, from: data),
+      profile.schemaVersion == MemProfile.currentSchemaVersion
+    else { return nil }
+    return profile
   }
 
   /// Stores a MemProfile for a model ID.

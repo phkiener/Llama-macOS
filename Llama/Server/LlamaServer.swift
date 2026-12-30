@@ -6,6 +6,10 @@ enum LlamaServerError: Error, LocalizedError, Equatable {
   case launchFailed(String)
   case invalidPath(String)
   case portInUse(port: Int, by: String)
+  /// The background service that `llama serve -hf ...` starts in a terminal
+  /// holds the port. Separate from `portInUse` because the app can fix this one
+  /// for the user, by stopping the service (see `HeaderView`).
+  case portInUseByService(port: Int)
 
   var errorDescription: String? {
     switch self {
@@ -15,6 +19,8 @@ enum LlamaServerError: Error, LocalizedError, Equatable {
       return "Invalid file: \(path)"
     case .portInUse(let port, let by):
       return "Port \(port) is in use by \(by)"
+    case .portInUseByService(let port):
+      return "Port \(port) is in use by the llama service"
     }
   }
 }
@@ -125,28 +131,6 @@ class LlamaServer {
     return "localhost"
   }
 
-  /// The host the app itself should use to reach the server.
-  ///
-  /// Unlike `resolvedHost` (which produces a URL for *other* devices), this is
-  /// about reachability from this machine. With a specific address configured,
-  /// loopback is only bound too when the engine is new enough
-  /// (`boundAddresses`), but the specific address is bound either way -- so
-  /// the app talks to that, which keeps this independent of the engine
-  /// version. `0.0.0.0` already includes loopback, so localhost stays the
-  /// cheapest way in.
-  nonisolated static var localHost: String {
-    guard let bindAddr = effectiveBindAddress, bindAddr != "0.0.0.0" else { return "localhost" }
-    return bindAddr
-  }
-
-  /// Whether the server answers on loopback (`localhost`/`127.0.0.1`). True
-  /// unless a specific address is bound on an engine too old to also bind
-  /// loopback (see `boundAddresses`).
-  static var servesLoopback: Bool {
-    guard let bindAddress = effectiveBindAddress else { return true }
-    return boundAddresses(for: bindAddress).contains { $0 == "0.0.0.0" || $0 == "127.0.0.1" }
-  }
-
   /// Components for the WebUI's origin, which every WebUI URL the app builds
   /// starts from. Built with `URLComponents` so an IPv6 bind literal is
   /// bracketed rather than ending up as an unparseable `http://::1:9931/`.
@@ -188,11 +172,9 @@ class LlamaServer {
   /// pre-flight's scan could kill the server a newer pre-flight just launched.
   private var startTask: Task<Void, Never>?
   private var healthCheckTask: Task<Void, Error>?
-  private let logger = Logger(subsystem: Logging.subsystem, category: "LlamaServer")
-  /// Static counterpart, for the type-level helpers (bind-address resolution).
   nonisolated private static let logger = Logger(
     subsystem: Logging.subsystem, category: "LlamaServer")
-  private let api = LlamaServerAPI()
+  private var api = LlamaServerAPI()
 
   enum ServerState: Equatable {
     case idle
@@ -202,10 +184,16 @@ class LlamaServer {
   }
 
   var state: ServerState = .idle {
-    didSet { NotificationCenter.default.post(name: .LBServerStateDidChange, object: self) }
+    didSet {
+      guard state != oldValue else { return }
+      NotificationCenter.default.post(name: .LBServerStateDidChange, object: self)
+    }
   }
   var modelStatuses: [String: ModelLoadState] = [:] {
-    didSet { NotificationCenter.default.post(name: .LBModelStatusDidChange, object: self) }
+    didSet {
+      guard modelStatuses != oldValue else { return }
+      NotificationCenter.default.post(name: .LBServerStateDidChange, object: self)
+    }
   }
   /// The IDs of the currently active models, derived from `modelStatuses`.
   /// A model counts as active while it's loaded or in the process of loading.
@@ -244,11 +232,11 @@ class LlamaServer {
     self.errorPipe = errorPipe
 
     setHandler(for: outputPipe) { message in
-      self.logger.info("llama-server: \(message, privacy: .public)")
+      Self.logger.info("llama-server: \(message, privacy: .public)")
     }
 
     setHandler(for: errorPipe) { message in
-      self.logger.error("llama-server error: \(message, privacy: .public)")
+      Self.logger.error("llama-server error: \(message, privacy: .public)")
       self.notePresetRejection(in: message)
     }
   }
@@ -293,7 +281,7 @@ class LlamaServer {
 
     rejectedOption = nil
     UserModelOverrides.suspend(dueTo: option)
-    logger.error("Suspending user overrides -- unknown option '\(option, privacy: .public)'")
+    Self.logger.error("Suspending user overrides -- unknown option '\(option, privacy: .public)'")
     ModelManager.shared.updateModelsFile()
     // No transient notice here: the menu carries a standing row for as long as
     // overrides stay suspended, which is the honest shape for a state that
@@ -419,7 +407,7 @@ class LlamaServer {
   /// automatic model discovery. Without it, llama-server scans the cache and
   /// lists every GGUF it finds; we manage the model list ourselves via
   /// `--models-preset`. A fixed `/tmp` path keeps the rendered command short.
-  nonisolated static let emptyCachePath = "/tmp/llama-empty-cache"
+  nonisolated private static let emptyCachePath = "/tmp/llama-empty-cache"
 
   /// Homebrew's bin dir, appended to the server's `PATH`. llama.cpp finds
   /// `ffmpeg` and `ffprobe` (needed for video input) through `PATH`, and an app
@@ -429,7 +417,7 @@ class LlamaServer {
   /// anything the inherited `PATH` already resolves keeps winning. Only the
   /// Apple Silicon location: the app doesn't run on Intel Macs, where Homebrew
   /// lives in `/usr/local/bin`.
-  nonisolated static let homebrewBinDir = "/opt/homebrew/bin"
+  nonisolated private static let homebrewBinDir = "/opt/homebrew/bin"
 
   /// Where the server writes its log (`--log-file`). `~/Library/Logs/<App>` is
   /// the macOS convention for app logs, and Console.app lists `.log` files there
@@ -441,38 +429,13 @@ class LlamaServer {
     .urls(for: .libraryDirectory, in: .userDomainMask)[0]
     .appendingPathComponent("Logs/Llama/llama-server.log").path
 
-  /// The addresses the server binds for a network bind address. Shared by
-  /// the `--host` argument (which renders them comma-joined) and
-  /// `servesLoopback`.
-  ///
-  /// `llama serve` listens only on the addresses it's given, so binding a
-  /// specific one (Tailscale, or a hand-set IP) would otherwise take loopback
-  /// away -- `localhost:<port>`, which most OpenAI-compatible clients default
-  /// to, would stop answering even on this Mac, and start answering again
-  /// whenever the address went away and we fell back to loopback. Listing
-  /// loopback alongside keeps localhost working in every mode. Every engine
-  /// at or above `floorVersion` accepts a list (llama.cpp PR #28690).
-  ///
-  /// `0.0.0.0` already covers loopback, and repeating `127.0.0.1` would fail
-  /// the second bind.
-  private static func boundAddresses(for bindAddress: String) -> [String] {
-    guard bindAddress != "0.0.0.0", bindAddress != "127.0.0.1"
-    else { return [bindAddress] }
-    return ["127.0.0.1", bindAddress]
-  }
-
-  /// The `--host` value for a network bind address.
-  private static func hostArgument(for bindAddress: String) -> String {
-    boundAddresses(for: bindAddress).joined(separator: ",")
-  }
-
   /// Builds the `llama serve` launch spec from the current settings. Pure with
-  /// respect to process state -- it only reads settings, the resolved binary
-  /// path and its version -- so the settings UI can call it to preview the
-  /// command. Returns nil when no llama binary has been resolved: none is
-  /// installed, or the launch-time check hasn't finished yet.
+  /// respect to process state -- it only reads settings and the resolved binary
+  /// path -- so the settings UI can call it to preview the command. Returns nil
+  /// when no llama binary has been resolved: none is installed, or the
+  /// launch-time check hasn't finished yet.
   static func buildLaunchSpec() -> LaunchSpec? {
-    // The path resolved at launch, not a fresh `LlamaBinaries.llamaPath`:
+    // The path resolved at launch, not a fresh `LlamaBinaries.resolve()`:
     // resolving can run a subprocess, and this runs on the main actor.
     guard let llamaPath = LlamaInstallManager.shared.currentPath else { return nil }
 
@@ -520,9 +483,14 @@ class LlamaServer {
       "--fit-target", String(Int(Model.fitTargetMb)),
     ])
 
-    // Bind to custom address if network exposure is enabled
+    // Bind to custom address if network exposure is enabled. Listing loopback
+    // alongside a specific address (Tailscale or a hand-set IP) keeps
+    // `localhost:<port>` working in every mode; every engine at or above
+    // `floorVersion` accepts a comma-separated list (llama.cpp PR #28690).
+    // `0.0.0.0` already covers loopback.
     if let bindAddress = effectiveBindAddress {
-      arguments.append(contentsOf: ["--host", hostArgument(for: bindAddress)])
+      let host = bindAddress == "0.0.0.0" ? "0.0.0.0" : "127.0.0.1,\(bindAddress)"
+      arguments.append(contentsOf: ["--host", host])
     }
 
     // Unload model from memory when idle
@@ -554,6 +522,14 @@ class LlamaServer {
       executablePath: llamaPath, arguments: arguments, extraArgCount: extraArgs.count, env: env)
   }
 
+  /// What `reclaimPort()` found holding the port and left alone.
+  private enum PortBlocker {
+    /// The llama service, which the user started from a terminal.
+    case service
+    /// Some unrelated process, by name.
+    case process(String)
+  }
+
   /// Reclaims `port` by killing any stray `llama serve` still listening on it.
   ///
   /// `stop()` only reaps the process *this* app instance tracks. If a prior
@@ -562,55 +538,91 @@ class LlamaServer {
   /// to bind and exits, so the stale orphan shadows every future launch and the
   /// webui shows no models. Killing the listener here breaks that cycle.
   ///
-  /// Scoped to `llama` processes: if some unrelated app holds the port we leave
-  /// it alone. In that case we return the name of the offending process so the
-  /// caller can surface the conflict as a clear error instead of letting the
-  /// bind fail opaquely; `nil` means the port is now ours to bind.
-  nonisolated static func reclaimPort() -> String? {
+  /// Two kinds of process are left alone, and returned so the caller can
+  /// surface the conflict as a clear error instead of letting the bind fail
+  /// opaquely: unrelated apps, and the llama service -- also a `llama` process,
+  /// but one the user started and may have models loaded in. The service is
+  /// stopped only when the user asked for it (`stoppingService`).
+  ///
+  /// `nil` means the port is now ours to bind.
+  nonisolated private static func reclaimPort(stoppingService: Bool) -> PortBlocker? {
     // `lsof -ti` prints just the PIDs listening on the TCP port.
-    let lsof = Process()
-    lsof.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
-    lsof.arguments = ["-ti", "tcp:\(port)", "-sTCP:LISTEN"]
-    let pipe = Pipe()
-    lsof.standardOutput = pipe
-    lsof.standardError = FileHandle.nullDevice
-    guard (try? lsof.run()) != nil else { return nil }
-    lsof.waitUntilExit()
-
-    let out = pipe.fileHandleForReading.readDataToEndOfFile()
-    let pids = String(decoding: out, as: UTF8.self)
+    let pids = output(of: "/usr/sbin/lsof", ["-ti", "tcp:\(port)", "-sTCP:LISTEN"])
       .split(whereSeparator: \.isNewline)
       .compactMap { pid_t($0) }
 
-    // The first non-`llama` process found holding the port, if any -- reported
-    // back so the caller can name it in the conflict error.
-    var blocker: String? = nil
+    // The first process found holding the port that we won't kill, if any.
+    var blocker: PortBlocker? = nil
 
     for pid in pids {
       // Only kill it if it's actually a `llama` process -- never a stranger
       // that happens to hold the port. `ps -o comm=` prints the executable path.
-      let ps = Process()
-      ps.executableURL = URL(fileURLWithPath: "/bin/ps")
-      ps.arguments = ["-p", "\(pid)", "-o", "comm="]
-      let psPipe = Pipe()
-      ps.standardOutput = psPipe
-      ps.standardError = FileHandle.nullDevice
-      guard (try? ps.run()) != nil else { continue }
-      ps.waitUntilExit()
-
-      let comm = String(decoding: psPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+      let comm = output(of: "/bin/ps", ["-p", "\(pid)", "-o", "comm="])
         .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !comm.isEmpty else { continue }
 
-      if comm.hasSuffix("llama") {
-        kill(pid, SIGKILL)
-      } else if !comm.isEmpty, blocker == nil {
+      let name = URL(fileURLWithPath: comm).lastPathComponent
+      if name != "llama" {
         // A process we won't touch -- keep just its name (not the full path) for
         // a user-facing message.
-        blocker = URL(fileURLWithPath: comm).lastPathComponent
+        blocker = blocker ?? .process(name)
+      } else if !isService(pid) {
+        kill(pid, SIGKILL)
+      } else if !stoppingService || !stopService(pid) {
+        blocker = blocker ?? .service
       }
     }
 
     return blocker
+  }
+
+  /// Whether a `llama` process is the llama service rather than a server of
+  /// ours: the service also listens on a `.sock`, which `llama serve` and
+  /// `llama service` in a terminal talk to, and the app's server doesn't.
+  ///
+  /// Looks at the sockets the process has open instead of connecting to the
+  /// default path, because that path moves with `XDG_CONFIG_HOME` -- usually
+  /// set in a shell profile, which an app opened from Finder never sees.
+  nonisolated private static func isService(_ pid: pid_t) -> Bool {
+    // `-a` ANDs the two filters (this process, unix sockets); `-Fn` prints one
+    // field per line, with socket paths prefixed by `n`.
+    output(of: "/usr/sbin/lsof", ["-a", "-p", "\(pid)", "-U", "-Fn"])
+      .split(whereSeparator: \.isNewline)
+      .contains { $0.hasPrefix("n/") && $0.hasSuffix(".sock") }
+  }
+
+  /// Stops the llama service and waits for it to exit, returning whether it did.
+  ///
+  /// SIGTERM is its clean shutdown, the same one `llama service stop` triggers:
+  /// it unloads its models and removes its socket. Unloading can take a while,
+  /// so this waits up to 30s, as `llama service stop` does. There's no SIGKILL
+  /// after that -- the error just comes back, and the user can try again.
+  nonisolated private static func stopService(_ pid: pid_t) -> Bool {
+    logger.info("stopping the llama service (pid \(pid))")
+    kill(pid, SIGTERM)
+    for _ in 0..<300 {
+      // Signal 0 only checks that the process exists.
+      if kill(pid, 0) != 0 { return true }
+      usleep(100_000)
+    }
+    logger.error("the llama service (pid \(pid)) didn't stop in time")
+    return false
+  }
+
+  /// Runs a command-line tool and returns what it printed, or an empty string if
+  /// it couldn't be started. Blocks until the tool exits.
+  nonisolated private static func output(of path: String, _ arguments: [String]) -> String {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: path)
+    process.arguments = arguments
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = FileHandle.nullDevice
+    guard (try? process.run()) != nil else { return "" }
+    // Read before waiting: a tool that fills the pipe would otherwise never exit.
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    process.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
   }
 
   /// Launches llama-server in Router Mode.
@@ -620,12 +632,15 @@ class LlamaServer {
   /// block for seconds when the machine is under load. Doing it synchronously on
   /// the main actor froze the UI (LLAMABARN-8M/8S), so we run it off the main
   /// actor and hop back to launch.
-  func start() {
+  ///
+  /// If the llama service holds the port, this ends in `.portInUseByService`
+  /// unless `stoppingService` is set -- pass it only when the user asked for the
+  /// service to be stopped, since that unloads the models running in it.
+  func start(stoppingService: Bool = false) {
     // Fast, non-blocking teardown of the previous run, on the main actor.
-    // Setting .idle first tells the outgoing process's termination handler this
-    // is an intentional stop (so it won't flip us to an error state); clearing
-    // activeProcess hands the actual (blocking) reap to the detached task below.
-    state = .idle
+    // Clearing `activeProcess` suppresses the outgoing process's termination
+    // handler (`guard self.activeProcess == proc`) and hands the blocking reap
+    // to the detached task below.
     modelStatuses = [:]
     stopStatusPolling()
     cleanUpPipes()
@@ -650,7 +665,7 @@ class LlamaServer {
       // seconds under load, so they must not run on the main actor.
       let blocker = await Task.detached {
         Self.terminateAndWait(previous)
-        return Self.reclaimPort()
+        return Self.reclaimPort(stoppingService: stoppingService)
       }.value
 
       // Back on the main actor. Bail if a newer start()/stop() superseded us
@@ -662,9 +677,14 @@ class LlamaServer {
       // The `isPortAvailable` re-check guards against the blocker having exited
       // since the scan (a stale blocker), so we only error on a real conflict.
       if let blocker, !Self.isPortAvailable(Self.port) {
-        logger.error(
-          "port \(Self.port) is held by \(blocker, privacy: .public); not launching server")
-        state = .error(.portInUse(port: Self.port, by: blocker))
+        let error: LlamaServerError
+        switch blocker {
+        case .service: error = .portInUseByService(port: Self.port)
+        case .process(let name): error = .portInUse(port: Self.port, by: name)
+        }
+        Self.logger.error(
+          "\(error.localizedDescription, privacy: .public); not launching server")
+        state = .error(error)
         return
       }
 
@@ -678,7 +698,7 @@ class LlamaServer {
   private func launchServerProcess() {
     // Resolve the launch spec up front; a missing install surfaces as an error.
     guard let spec = Self.buildLaunchSpec() else {
-      logger.error("llama binary not found")
+      Self.logger.error("llama binary not found")
       state = .error(.invalidPath("llama"))
       return
     }
@@ -711,6 +731,8 @@ class LlamaServer {
     environment["PATH"] = [environment["PATH"], Self.homebrewBinDir]
       .compactMap { $0 }.joined(separator: ":")
     process.environment = environment
+    api = LlamaServerAPI(
+      arguments: spec.arguments, environment: environment, workingDirectory: workingDirectory)
 
     process.standardOutput = Pipe()
     process.standardError = Pipe()
@@ -746,7 +768,7 @@ class LlamaServer {
       attachOutputHandlers(for: process)
     } catch {
       let errorMessage = "Process launch failed: \(error.localizedDescription)"
-      logger.error("Failed to launch process: \(error)")
+      Self.logger.error("Failed to launch process: \(error)")
       self.state = .error(.launchFailed(errorMessage))
       self.modelStatuses = [:]
       return
@@ -770,17 +792,18 @@ class LlamaServer {
     cleanUpResources()
   }
 
-  /// Reloads the server (restarts) to pick up changes in configuration (e.g. models list)
-  func reload() {
+  /// Reloads the server (restarts) to pick up changes in configuration (e.g. models list).
+  /// `stoppingService`: see `start()`.
+  func reload(stoppingService: Bool = false) {
     // Skip reload only if server is idle (never started or intentionally stopped)
     guard state != .idle else { return }
-    logger.info("Restarting server to apply configuration changes")
+    Self.logger.info("Restarting server to apply configuration changes")
 
     // Regenerate models.ini before restarting to pick up any setting changes
     // (e.g. context window size) that affect the INI content.
     ModelManager.shared.updateModelsFile()
 
-    start()
+    start(stoppingService: stoppingService)
   }
 
   /// Applies a models.ini change to a running server without a restart, via the
@@ -797,17 +820,15 @@ class LlamaServer {
       reload()
       return
     }
-    logger.info("Reloading server model list in place")
+    Self.logger.info("Reloading server model list in place")
     Task {
       if !(await api.reloadModels()) {
-        await MainActor.run {
-          // The common way a bad override surfaces: the file changed under a
-          // running server, and the router refused it. Recovering here avoids
-          // a restart into the same rejection.
-          if !self.recoverFromPresetRejection() {
-            // Request failed (server wedged?) -- restart to get back to a good state.
-            self.reload()
-          }
+        // The common way a bad override surfaces: the file changed under a
+        // running server, and the router refused it. Recovering here avoids
+        // a restart into the same rejection.
+        if !self.recoverFromPresetRejection() {
+          // Request failed (server wedged?) -- restart to get back to a good state.
+          self.reload()
         }
       }
     }
@@ -887,6 +908,11 @@ class LlamaServer {
   /// Switch the active model in the UI. In Router Mode, this doesn't restart the server,
   /// but updates what Llama considers the "current" model.
   func loadModel(_ model: Model) {
+    // The request below goes to whatever listens on the port. While that's the
+    // llama service, it would load the model there, without the app's settings
+    // -- and the menu header already says what's wrong and how to fix it.
+    if case .error(.portInUseByService) = state { return }
+
     if !isRunning && !isLoading {
       start()
     }
@@ -910,7 +936,7 @@ class LlamaServer {
       _ = await api.loadModel(id: model.id)
     }
 
-    logger.info("Requested active model: \(model.displayName)")
+    Self.logger.info("Requested active model: \(model.displayName)")
   }
 
   /// Deselects the current model in the UI.
@@ -961,13 +987,9 @@ class LlamaServer {
       _ = await api.unloadModel(id: sleepingModelId)
     }
 
-    await MainActor.run {
-      if self.state == .loading {
-        self.state = .running
-      }
-      if self.modelStatuses != newStatuses {
-        self.modelStatuses = newStatuses
-      }
+    if state == .loading {
+      state = .running
     }
+    modelStatuses = newStatuses
   }
 }

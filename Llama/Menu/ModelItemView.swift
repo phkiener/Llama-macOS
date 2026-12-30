@@ -17,6 +17,13 @@ import Foundation
 /// resumes, and a pause/play glyph says so. Either way the glyph is decorative,
 /// because the whole row is the click target.
 ///
+/// An updating model is the exception: it shows the transfer like a download
+/// (progress fill, byte count), but its old files are on disk and in use, so
+/// it navigates like an installed row -- chevron, page and all. Otherwise its
+/// page, with Delete, Chat and Load, would be out of reach for as long as the
+/// update takes. All of the update's controls move to the page (pause/resume,
+/// cancel), so the row has no hover X either.
+///
 /// Cancel is the one action that doesn't fit that scheme: a downloading row
 /// genuinely has two, and nowhere to put the second. So it slides in on hover,
 /// to the left of the persistent glyph -- which keeps that glyph in the same
@@ -162,16 +169,11 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
     leading.alignment = .centerY
     leading.spacing = Layout.iconTextSpacing
 
-    // Spacer
-    let spacer = NSView()
-    spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
     // Trailing glyphs, gated in `updateTrailingGlyphs`. Cancel comes first so it
     // opens a column to the left of the persistent glyph, which stays put. The
     // chevron and pause/play never show at once, so they share the last column.
     let rootStack = NSStackView(
-      views: [leading, spacer, cancelImageView, chevronImageView, pausePlayImageView])
+      views: [leading, .flexibleSpacer(), cancelImageView, chevronImageView, pausePlayImageView])
     rootStack.orientation = .horizontal
     rootStack.alignment = .centerY
     rootStack.spacing = 6
@@ -179,12 +181,8 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
     contentView.addSubview(rootStack)
     rootStack.pinToSuperview()
 
-    // Pin to a fixed row size. The width clamp prevents a long title from
-    // widening the menu; the height clamp gives every row a consistent 40pt rhythm.
-    NSLayoutConstraint.activate([
-      widthAnchor.constraint(equalToConstant: Layout.menuWidth),
-      heightAnchor.constraint(equalToConstant: 40),
-    ])
+    // Fixed height gives every row a consistent 40pt rhythm.
+    heightAnchor.constraint(equalToConstant: 40).isActive = true
 
     // Constraints
     for glyph in [cancelImageView, chevronImageView, pausePlayImageView] {
@@ -214,16 +212,16 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
   }
 
   @objc private func didClickRow() {
-    let isInstalled = modelManager.isInstalled(model)
+    // Files on disk, not `status(for:) == .installed`: an installed model that's
+    // updating reads as downloading, yet still opens its page (see the class note).
+    let hasFiles = modelManager.hasInstalledFiles(model)
 
-    // Files on disk, not `isInstalled`: an installed model that's updating
-    // reads as downloading, and its row still has to pause.
-    if !model.isCompatible() && !modelManager.hasInstalledFiles(model) {
+    if !model.isCompatible() && !hasFiles {
       NSSound.beep()
       return
     }
 
-    if isInstalled {
+    if hasFiles {
       onOpen?()
     } else {
       actionHandler.performPrimaryAction(for: model)
@@ -249,7 +247,7 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
       || !cancelImageView.bounds.contains(cancelImageView.convert(loc, from: nil))
   }
 
-  func refresh() {
+  override func refresh() {
     let isActive = server.isActive(model: model)
     let isLoading = server.isLoading(model: model)
     let status = modelManager.status(for: model)
@@ -372,7 +370,7 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
 
   override var highlightEnabled: Bool {
     // Incompatible, not-installed rows can't be acted on -- no highlight.
-    // (An updating one can: it pauses and cancels like any download.)
+    // (An updating one can: it opens its page like any installed row.)
     if !model.isCompatible() && !modelManager.hasInstalledFiles(model) {
       return false
     }
@@ -389,16 +387,19 @@ final class ModelItemView: ItemView, NSGestureRecognizerDelegate {
   // is an actual button and stays hover-only. Called from both `refresh()`
   // (state changes while hovered) and `highlightDidChange` (hover enters/leaves).
   private func updateTrailingGlyphs() {
-    cancelImageView.isHidden = !(isHighlighted && showAsDownloading)
-    // Both keyed off `showAsDownloading` rather than the live-or-paused state,
-    // so a cancelled row doesn't flash a chevron for a frame before it goes.
-    pausePlayImageView.isHidden = !showAsDownloading
-    chevronImageView.isHidden = showAsDownloading || !modelManager.isInstalled(model)
+    // Keyed off files on disk, not `status(for:) == .installed`: an updating row
+    // navigates, so it gets the chevron, not pause/play or the cancel X -- those
+    // are on its page (see the class note). A cancelled fresh download has no
+    // files, so it doesn't flash a chevron for a frame before it goes.
+    let hasFiles = modelManager.hasInstalledFiles(model)
+    cancelImageView.isHidden = !(isHighlighted && showAsDownloading) || hasFiles
+    pausePlayImageView.isHidden = !showAsDownloading || hasFiles
+    chevronImageView.isHidden = !hasFiles
   }
 
   override func viewDidChangeEffectiveAppearance() {
     super.viewDidChangeEffectiveAppearance()
-    cancelImageView.contentTintColor = .tertiaryLabelColor
+    cancelImageView.contentTintColor = Theme.Colors.textSecondary
     chevronImageView.contentTintColor = .tertiaryLabelColor
     pausePlayImageView.contentTintColor = pausePlayTint
   }

@@ -69,7 +69,7 @@ enum LlamaBinaries {
   /// The build the app installs and keeps its own binary at -- the pinned
   /// target, not whatever is newest. Bump per app release after smoke-testing
   /// `serve` + `fit-params`; the app's auto-updater then rolls it out.
-  static let targetVersion = LlamaVersion(parsing: "b12970")!
+  static let targetVersion = LlamaVersion(parsing: "b13499")!
 
   /// The minimum build the app accepts from an unmanaged install (e.g.
   /// Homebrew). Below it, the app runs its own binary instead -- it can't
@@ -94,19 +94,6 @@ enum LlamaBinaries {
   /// also hosts manual installs.
   private static func isHomebrew(at path: String) -> Bool {
     (path as NSString).resolvingSymlinksInPath.contains("/Cellar/")
-  }
-
-  /// Whether `pathEntry` is an `install.sh` copy the app should run: a real
-  /// file rather than a symlink (`destinationOfSymbolicLink` doesn't follow
-  /// links, so it succeeds exactly when the entry itself is one), at or above
-  /// `targetVersion`. Runs the binary to read its version, so it blocks.
-  private static func hasCurrentInstallScriptCopy() -> Bool {
-    let fm = FileManager.default
-    guard fm.isExecutableFile(atPath: pathEntry),
-      (try? fm.destinationOfSymbolicLink(atPath: pathEntry)) == nil,
-      let version = readVersion(at: pathEntry)
-    else { return false }
-    return version >= targetVersion
   }
 
   /// Dev affordance: pretend unmanaged installs (the `install.sh` copy,
@@ -138,26 +125,34 @@ enum LlamaBinaries {
     !ignoresUnmanaged && unmanagedInstall() != nil
   }
 
-  /// Resolves the active `llama` binary in the order described on the type.
-  /// Nil when none is found, which is what sends the app down the install flow
-  /// -- including when the only install is the user's own, below the floor.
+  /// Resolves the active `llama` binary in the order described on the type,
+  /// returning its path, origin, and parsed version (read once, so callers
+  /// don't re-spawn `llama version`). Nil when none is found, which is what
+  /// sends the app down the install flow -- including when the only install is
+  /// the user's own, below the floor.
   ///
-  /// Runs a `version` subprocess when an `install.sh` copy or an unmanaged
-  /// install is present, so call off the main thread. Main-actor code (the
-  /// server launch) reads the result cached on `LlamaInstallManager` instead.
-  static func resolve() -> (path: String, origin: Origin)? {
+  /// Runs a `version` subprocess, so call off the main thread. Main-actor code
+  /// (the server launch) reads the result cached on `LlamaInstallManager`.
+  static func resolve() -> (path: String, origin: Origin, version: LlamaVersion?)? {
+    let fm = FileManager.default
     if ignoresUnmanaged {
       logger.debug("ignoreUnmanagedLlama set; ignoring unmanaged installs")
     } else {
-      if hasCurrentInstallScriptCopy() {
-        return (pathEntry, .external)
+      // `install.sh` copy on PATH: must be a real file (not our symlink) at or
+      // above `targetVersion`.
+      if fm.isExecutableFile(atPath: pathEntry),
+        (try? fm.destinationOfSymbolicLink(atPath: pathEntry)) == nil,
+        let version = readVersion(at: pathEntry),
+        version >= targetVersion
+      {
+        return (pathEntry, .external, version)
       }
 
       // A version that can't be read counts as too old: the app can't tell
       // whether the binary works, and its own pinned build is known to.
       if let path = unmanagedInstall() {
         if let version = readVersion(at: path), version >= floorVersion {
-          return (path, isHomebrew(at: path) ? .brew : .external)
+          return (path, isHomebrew(at: path) ? .brew : .external, version)
         }
         logger.debug(
           "Skipping \(path, privacy: .public): below \(floorVersion.tag, privacy: .public) or version unreadable"
@@ -165,22 +160,11 @@ enum LlamaBinaries {
       }
     }
 
-    if FileManager.default.isExecutableFile(atPath: managedPath) {
-      return (managedPath, .managed)
+    if fm.isExecutableFile(atPath: managedPath) {
+      return (managedPath, .managed, readVersion(at: managedPath))
     }
 
     return nil
-  }
-
-  /// The path to the `llama` binary to invoke, or `nil` if none is installed.
-  /// Blocks like `resolve()`, so call off the main thread.
-  static var llamaPath: String? {
-    guard let path = resolve()?.path else {
-      logger.error("No llama binary found")
-      return nil
-    }
-    logger.debug("Using llama binary at \(path, privacy: .public)")
-    return path
   }
 
   /// Reads the version reported by the binary at `path`, or nil if it can't be

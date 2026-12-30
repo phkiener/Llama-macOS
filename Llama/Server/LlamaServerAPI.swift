@@ -1,5 +1,4 @@
 import Foundation
-import os.log
 
 /// Per-model load state as reported by llama-server's `/models` endpoint.
 enum ModelLoadState: String, Equatable {
@@ -18,7 +17,68 @@ enum ModelLoadState: String, Equatable {
 /// HTTP client for communicating with llama-server's REST API.
 /// Encapsulates request building and response parsing for server endpoints.
 struct LlamaServerAPI {
-  private let logger = Logger(subsystem: Logging.subsystem, category: "LlamaServerAPI")
+  private let apiKey: String?
+
+  /// Capture the keys the process was launched with, not defaults that may
+  /// have changed while that process is still running.
+  init(
+    arguments: [String] = [], environment: [String: String] = [:], workingDirectory: String = "."
+  ) {
+    func fileKey(_ path: String?) -> String? {
+      guard let path else { return nil }
+      let base = URL(fileURLWithPath: workingDirectory, isDirectory: true)
+      let url = URL(fileURLWithPath: path, relativeTo: base)
+      guard let contents = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+      return contents.components(separatedBy: "\n").first { !$0.isEmpty && !$0.hasPrefix("#") }
+    }
+
+    for (index, argument) in arguments.enumerated() where index + 1 < arguments.count {
+      switch argument.replacingOccurrences(of: "_", with: "-") {
+      case "--api-key":
+        if let key = Self.firstKey(arguments[index + 1]) {
+          apiKey = key
+          return
+        }
+      case "--api-key-file":
+        if let key = fileKey(arguments[index + 1]) {
+          apiKey = key
+          return
+        }
+      default:
+        break
+      }
+    }
+    apiKey =
+      Self.firstKey(environment["LLAMA_API_KEY"] ?? "")
+      ?? fileKey(environment["LLAMA_ARG_API_KEY_FILE"])
+  }
+
+  /// Match llama.cpp's CSV key list, including quoted commas and doubled quotes.
+  private static func firstKey(_ value: String) -> String? {
+    let characters = Array(value)
+    var field = ""
+    var quoted = false
+    var index = 0
+    while index < characters.count {
+      let character = characters[index]
+      if character == "\"" {
+        if !quoted {
+          if field.isEmpty { quoted = true } else { field.append(character) }
+        } else if index + 1 < characters.count && characters[index + 1] == "\"" {
+          field.append(character)
+          index += 1
+        } else {
+          quoted = false
+        }
+      } else if character == "," && !quoted {
+        if !field.isEmpty { return field }
+      } else {
+        field.append(character)
+      }
+      index += 1
+    }
+    return field.isEmpty ? nil : field
+  }
 
   // MARK: - Public API
 
@@ -63,11 +123,10 @@ struct LlamaServerAPI {
 
   // MARK: - Private Helpers
 
-  // Always the current effective host and port -- read live so a runtime change
-  // (port, or a new network bind address) is picked up without recreating the
-  // client. The host matters: with a specific bind address the server isn't on
-  // loopback at all, so localhost would silently fail every request.
-  private var baseUrl: String { "http://\(LlamaServer.localHost):\(LlamaServer.port)" }
+  // Always loopback + the current effective port -- read live so a runtime port
+  // change is picked up without recreating the client. Every engine at or above
+  // `floorVersion` listens on loopback even when also bound to a specific IP.
+  private var baseUrl: String { "http://127.0.0.1:\(LlamaServer.port)" }
 
   /// A session that never caches.
   ///
@@ -85,38 +144,35 @@ struct LlamaServerAPI {
   }()
 
   /// Sends a GET request and returns the response data.
-  private func get(endpoint: String, timeout: TimeInterval = 2.0) async -> Data? {
+  private func get(endpoint: String) async -> Data? {
     guard let url = URL(string: "\(baseUrl)/\(endpoint)") else { return nil }
-
     var request = URLRequest(url: url)
-    request.timeoutInterval = timeout
-
-    do {
-      let (data, response) = try await Self.session.data(for: request)
-      guard let httpResponse = response as? HTTPURLResponse,
-        httpResponse.statusCode == 200
-      else { return nil }
-      return data
-    } catch {
-      return nil
-    }
+    request.timeoutInterval = 2.0
+    return await send(request)
   }
 
   /// Sends a POST request with JSON body.
-  /// Returns true if the request succeeded (2xx status).
+  /// Returns true if the request succeeded (200 status).
   private func post(endpoint: String, body: [String: Any]) async -> Bool {
     guard let url = URL(string: "\(baseUrl)/\(endpoint)") else { return false }
-
     var request = URLRequest(url: url)
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+    return await send(request) != nil
+  }
 
+  private func send(_ request: URLRequest) async -> Data? {
+    var request = request
+    if let apiKey {
+      request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+    }
     do {
-      let (_, response) = try await Self.session.data(for: request)
-      return (response as? HTTPURLResponse)?.statusCode == 200
+      let (data, response) = try await Self.session.data(for: request)
+      guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+      return data
     } catch {
-      return false
+      return nil
     }
   }
 

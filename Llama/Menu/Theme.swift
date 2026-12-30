@@ -32,6 +32,15 @@ enum Theme {
       dark: NSColor.white.withAlphaComponent(0.65)
     )
 
+    // Red for an action that's about to destroy something (Delete's armed
+    // state). Plain systemRed was hard to read as text on a light menu,
+    // especially on the grey hover background, so light mode darkens it by
+    // mixing in 30% black; dark mode keeps systemRed, which reads fine there.
+    static let destructive = NSColor.dynamic(
+      light: NSColor.systemRed.blended(withFraction: 0.3, of: .black) ?? .systemRed,
+      dark: .systemRed
+    )
+
     // Subtle background color for visual grouping -- adapts to light/dark mode
     static let subtleBackground = NSColor.dynamic(
       light: NSColor.black.withAlphaComponent(0.06),
@@ -65,12 +74,6 @@ enum Theme {
     static let pillThumb = NSColor.dynamic(
       light: NSColor.white,
       dark: NSColor.white.withAlphaComponent(0.25)
-    )
-
-    // Success/checkmark color -- darker in light mode for better contrast
-    static let success = NSColor.dynamic(
-      light: NSColor(red: 0.2, green: 0.55, blue: 0.2, alpha: 1.0),
-      dark: NSColor.systemGreen
     )
   }
 
@@ -107,6 +110,19 @@ extension Theme {
   // Used for less prominent metadata like model details (line 2)
   static func tertiaryLabel(_ text: String = "") -> NSTextField {
     makeLabel(text, font: Fonts.secondary, color: Colors.textSecondary)
+  }
+
+  // Creates a multi-line word-wrapping tertiary label constrained to the menu's
+  // content width (used for banners, warnings, and descriptions).
+  static func wrappingLabel(_ text: String = "") -> NSTextField {
+    let label = tertiaryLabel(text)
+    label.cell?.wraps = true
+    label.cell?.isScrollable = false
+    label.usesSingleLineMode = false
+    label.maximumNumberOfLines = 0
+    label.lineBreakMode = .byWordWrapping
+    label.preferredMaxLayoutWidth = Layout.contentWidth
+    return label
   }
 
   // Internal helper -- creates a non-editable, non-selectable label with specified styling

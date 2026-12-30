@@ -24,6 +24,7 @@ struct CaptureModel: Identifiable, Equatable {
 /// so you never lose sight of what you wrote. Type to filter, ↑/↓ to move, Enter
 /// to pick; Esc closes the menu and returns to the prompt.
 struct CaptureView: View {
+  let hostWindow: NSWindow
   let models: [CaptureModel]
   /// Called with the entered text and the chosen model when the user submits.
   let onSubmit: (String, CaptureModel?) -> Void
@@ -40,26 +41,26 @@ struct CaptureView: View {
   @State private var picking = false
   @State private var selected: Int      // index into `models` -- the target
   @State private var highlight = 0      // highlighted row in the filtered list
-  @State private var hostWindow: NSWindow?
   @FocusState private var focus: Field?
 
   private static let fieldHeight: CGFloat = 64
   private static let footerHeight: CGFloat = 34
   private static let rowHeight: CGFloat = 34
   private static let filterHeight = rowHeight  // filter field matches a model row
-  private static let dividerHeight: CGFloat = 1  // hairline between filter and list
   private static let rowSpacing: CGFloat = 1   // gap between rows in the list
   private static let selectorPadding: CGFloat = 8
   private static let maxRows = 6        // list scrolls beyond this
   private static let cardGap: CGFloat = 8  // transparent gap between the two cards
 
   init(
+    hostWindow: NSWindow,
     models: [CaptureModel],
     startIndex: Int,
     onSubmit: @escaping (String, CaptureModel?) -> Void,
     onCancel: @escaping () -> Void,
     onHeightChange: @escaping (CGFloat) -> Void
   ) {
+    self.hostWindow = hostWindow
     self.models = models
     self.onSubmit = onSubmit
     self.onCancel = onCancel
@@ -122,7 +123,6 @@ struct CaptureView: View {
     }
     .frame(maxHeight: .infinity, alignment: .top)
     .background(shortcutKeys)
-    .background(WindowAccessor(window: $hostWindow))
     // Esc closes the picker (keeping the prompt); otherwise it cancels the panel.
     .onKeyPress(.escape) {
       if picking { closePicker(); return .handled }
@@ -134,8 +134,12 @@ struct CaptureView: View {
     // Focus the prompt only once the panel is key -- setting @FocusState before
     // then is a no-op that also spends the transition, leaving the field
     // unfocused (see also `focusPromptIfKey`).
-    .onAppear(perform: reportHeight)
-    .onChange(of: hostWindow) { focusPromptIfKey() }
+    .onAppear {
+      reportHeight()
+      // Defer one tick so the freshly-hosted TextField is attached to the
+      // responder chain before `@FocusState` targets it.
+      DispatchQueue.main.async { focusPromptIfKey() }
+    }
     .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
       if (note.object as? NSWindow) === hostWindow { focusPromptIfKey() }
     }
@@ -274,11 +278,8 @@ struct CaptureView: View {
     // The input card is immutable: field + chip whenever models are installed.
     let inputCard = Self.fieldHeight + (models.isEmpty ? 0 : Self.footerHeight)
     if picking {
-      // filter + divider + list, three inter-item gaps plus the outer padding
-      // (4 * selectorPadding: one gap on each side of the divider, plus top and
-      // bottom padding).
-      let selectorCard =
-        Self.filterHeight + Self.dividerHeight + listHeight + 4 * Self.selectorPadding
+      // filter + list, one inter-item gap plus top and bottom outer padding.
+      let selectorCard = Self.filterHeight + listHeight + 3 * Self.selectorPadding
       onHeightChange(inputCard + Self.cardGap + selectorCard)
     } else {
       onHeightChange(inputCard)
@@ -292,7 +293,7 @@ struct CaptureView: View {
   /// so we wait for key status (initial open, or regaining key). No-op while
   /// picking, so it never steals focus from the filter field.
   private func focusPromptIfKey() {
-    guard !picking, hostWindow?.isKeyWindow == true else { return }
+    guard !picking, hostWindow.isKeyWindow else { return }
     focus = .prompt
   }
 
@@ -330,7 +331,7 @@ struct CaptureView: View {
   /// async hop).
   private func movePromptCaretToEnd() {
     DispatchQueue.main.async {
-      guard let editor = hostWindow?.firstResponder as? NSTextView else { return }
+      guard let editor = hostWindow.firstResponder as? NSTextView else { return }
       let end = (editor.string as NSString).length
       editor.setSelectedRange(NSRange(location: end, length: 0))
     }
@@ -343,36 +344,6 @@ struct CaptureView: View {
       return
     }
     onSubmit(trimmed, currentModel)
-  }
-}
-
-/// Reports the hosting `NSWindow` back to SwiftUI so we can react to its key
-/// state (needed to focus the prompt only once the panel is actually key).
-///
-/// Reads the window from `viewDidMoveToWindow` -- AppKit calls that exactly when
-/// the view is attached, so the window is always non-nil there. (A one-shot
-/// `DispatchQueue.main.async` grab races the attachment and intermittently sees
-/// `nil`, which left focus unset ~30% of the time.)
-private struct WindowAccessor: NSViewRepresentable {
-  @Binding var window: NSWindow?
-
-  func makeNSView(context: Context) -> TrackingView {
-    let view = TrackingView()
-    view.onWindowChange = { newWindow in
-      // Defer out of the layout pass to avoid mutating SwiftUI state mid-update.
-      DispatchQueue.main.async { window = newWindow }
-    }
-    return view
-  }
-
-  func updateNSView(_ nsView: TrackingView, context: Context) {}
-
-  final class TrackingView: NSView {
-    var onWindowChange: ((NSWindow?) -> Void)?
-    override func viewDidMoveToWindow() {
-      super.viewDidMoveToWindow()
-      onWindowChange?(window)
-    }
   }
 }
 

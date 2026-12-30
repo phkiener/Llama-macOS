@@ -59,6 +59,25 @@ enum UserSettings {
 
   private static let defaults = UserDefaults.standard
 
+  private static func setOptional(_ value: Any?, forKey key: String) {
+    if let value {
+      defaults.set(value, forKey: key)
+    } else {
+      defaults.removeObject(forKey: key)
+    }
+  }
+
+  /// Persists `newValue` and posts `.LBUserSettingsDidChange` only when the
+  /// effective value actually changed -- avoids a redundant server restart on
+  /// a no-op write.
+  private static func updateSetting<T: Equatable>(
+    _ newValue: T, current: T, key: String, encode: (T) -> Any?
+  ) {
+    guard newValue != current else { return }
+    setOptional(encode(newValue), forKey: key)
+    NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+  }
+
   /// Whether the user has seen the welcome popover on first launch.
   static var hasSeenWelcome: Bool {
     get {
@@ -162,9 +181,8 @@ enum UserSettings {
   /// shortcut is set -- the default. We ship no default combo on purpose: any
   /// choice would silently claim a system-wide key from whatever the user
   /// already has bound to it. Stored as a `[keyCode, modifiers]` dict of the
-  /// same Carbon values `GlobalHotkey.Combo` carries. The setter posts
-  /// `LBGlobalInputShortcutDidChange` so the controller re-registers the
-  /// hotkey immediately -- no relaunch needed.
+  /// same Carbon values `GlobalHotkey.Combo` carries. The setter re-registers
+  /// the hotkey on `GlobalInputController` immediately -- no relaunch needed.
   static var globalInputShortcut: GlobalHotkey.Combo? {
     get {
       guard let dict = defaults.dictionary(forKey: Keys.globalInputShortcut),
@@ -175,14 +193,12 @@ enum UserSettings {
     }
     set {
       guard newValue != globalInputShortcut else { return }
-      if let newValue {
-        defaults.set(
-          ["keyCode": newValue.keyCode, "modifiers": newValue.modifiers],
-          forKey: Keys.globalInputShortcut)
-      } else {
-        defaults.removeObject(forKey: Keys.globalInputShortcut)
+      setOptional(
+        newValue.map { ["keyCode": $0.keyCode, "modifiers": $0.modifiers] },
+        forKey: Keys.globalInputShortcut)
+      Task { @MainActor in
+        GlobalInputController.shared.registerHotkey()
       }
-      NotificationCenter.default.post(name: .LBGlobalInputShortcutDidChange, object: nil)
     }
   }
 
@@ -288,11 +304,7 @@ enum UserSettings {
       defaults.string(forKey: Keys.exposeToNetworkFingerprint)
     }
     set {
-      if let newValue {
-        defaults.set(newValue, forKey: Keys.exposeToNetworkFingerprint)
-      } else {
-        defaults.removeObject(forKey: Keys.exposeToNetworkFingerprint)
-      }
+      setOptional(newValue, forKey: Keys.exposeToNetworkFingerprint)
     }
   }
 
@@ -311,15 +323,7 @@ enum UserSettings {
     set {
       // Normalize: keep only an in-range value, otherwise fall back to default.
       let normalized = newValue.flatMap { serverPortRange.contains($0) ? $0 : nil }
-      // Avoid a redundant change notification (which would needlessly restart
-      // the server) when the effective value isn't actually changing.
-      guard normalized != serverPort else { return }
-      if let normalized {
-        defaults.set(normalized, forKey: Keys.serverPort)
-      } else {
-        defaults.removeObject(forKey: Keys.serverPort)
-      }
-      NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+      updateSetting(normalized, current: serverPort, key: Keys.serverPort) { $0 }
     }
   }
 
@@ -332,9 +336,7 @@ enum UserSettings {
       return SleepIdleTime(rawValue: value) ?? .fiveMin
     }
     set {
-      guard defaults.integer(forKey: Keys.sleepIdleTime) != newValue.rawValue else { return }
-      defaults.set(newValue.rawValue, forKey: Keys.sleepIdleTime)
-      NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+      updateSetting(newValue, current: sleepIdleTime, key: Keys.sleepIdleTime) { $0.rawValue }
     }
   }
 
@@ -352,9 +354,7 @@ enum UserSettings {
       defaults.bool(forKey: Keys.agentMode)
     }
     set {
-      guard newValue != agentMode else { return }
-      defaults.set(newValue, forKey: Keys.agentMode)
-      NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+      updateSetting(newValue, current: agentMode, key: Keys.agentMode) { $0 }
     }
   }
 
@@ -376,13 +376,9 @@ enum UserSettings {
         .map { URL(fileURLWithPath: $0, isDirectory: true) }
     }
     set {
-      guard newValue?.path != customWebUIDirectory?.path else { return }
-      if let newValue {
-        defaults.set(newValue.path, forKey: Keys.customWebUIDirectory)
-      } else {
-        defaults.removeObject(forKey: Keys.customWebUIDirectory)
-      }
-      NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+      updateSetting(
+        newValue?.path, current: customWebUIDirectory?.path, key: Keys.customWebUIDirectory
+      ) { $0 }
     }
   }
 
@@ -411,10 +407,9 @@ enum UserSettings {
       }
     }
     set {
-      guard newValue != modelAliases else { return }
-      defaults.set(
-        newValue.map { ["name": $0.name, "model": $0.modelId] }, forKey: Keys.modelAliases)
-      NotificationCenter.default.post(name: .LBUserSettingsDidChange, object: nil)
+      updateSetting(newValue, current: modelAliases, key: Keys.modelAliases) {
+        $0.map { ["name": $0.name, "model": $0.modelId] }
+      }
     }
   }
 
@@ -440,7 +435,7 @@ enum UserSettings {
   // MARK: - Context Tier Preferences
 
   /// Returns the user-selected context tier for a model, or nil if not set.
-  /// When nil, the model should use the default 4K tier.
+  /// When nil, the model uses the default (see `Model.effectiveCtxTier`).
   static func selectedCtxTier(for modelId: String) -> ContextTier? {
     guard let dict = defaults.dictionary(forKey: Keys.selectedCtxTiers),
       let rawValue = dict[modelId] as? Int
@@ -449,8 +444,9 @@ enum UserSettings {
   }
 
   /// Sets the user-selected context tier for a model.
-  /// Pass nil to clear the preference and use the default (4K).
+  /// Pass nil to clear the preference and use the default.
   static func setSelectedCtxTier(_ tier: ContextTier?, for modelId: String) {
+    guard tier != selectedCtxTier(for: modelId) else { return }
     var dict = defaults.dictionary(forKey: Keys.selectedCtxTiers) ?? [:]
     if let tier {
       dict[modelId] = tier.rawValue

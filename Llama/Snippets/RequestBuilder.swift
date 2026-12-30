@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import os.log
 
 /// The API request builder: a page that composes a request against the local
@@ -43,10 +43,12 @@ enum RequestBuilder {
       return nil
     }
 
-    let base = "http://\(LlamaServer.resolvedHost):\(LlamaServer.port)"
-    // Encoded as JSON so a model id containing quotes can't break out of the
-    // surrounding script.
-    guard let json = try? JSONSerialization.data(withJSONObject: ["baseUrl": base, "model": modelId]),
+    var origin = LlamaServer.webuiComponents()
+    origin.path = ""
+    guard let base = origin.string,
+      // Encoded as JSON so a model id containing quotes can't break out of the
+      // surrounding script.
+      let json = try? JSONSerialization.data(withJSONObject: ["baseUrl": base, "model": modelId]),
       let config = String(data: json, encoding: .utf8)
     else { return nil }
 
